@@ -31,6 +31,16 @@ pkgs.runCommand "cargo-nix-plugin-executable-targets-test"
       }
     '
 
+    lockfileCargoNixExpr='
+      let
+        pkgs = import ${pkgs.path} { system = "${pkgs.stdenv.hostPlatform.system}"; };
+      in import ${pluginSrc}/lib {
+        inherit pkgs;
+        src = ${testProject};
+        rootFeatures = [ "executable-app/example-feature" ];
+      }
+    '
+
     instantiate() {
       nix-instantiate \
         --option plugin-files "${plugin}/lib/nix/plugins" \
@@ -45,6 +55,15 @@ pkgs.runCommand "cargo-nix-plugin-executable-targets-test"
       --expr "builtins.attrNames ($cargoNixExpr).workspaceMembers.executable-app.executableTargets.examples")
     [[ "$bins" == '[ "first-bin" "second-bin" ]' ]]
     [[ "$examples" == '[ "dev-example" ]' ]]
+
+    targetInventoryExpr='c: let package = builtins.getAttr c.resolved.workspaceMembers.executable-app c.resolved.crates; in { bins = package.crateBin; examples = package.crateExample; }'
+    metadataTargetInventory=$(nix-instantiate --eval --strict --json \
+      --option plugin-files "${plugin}/lib/nix/plugins" \
+      --expr "($targetInventoryExpr) ($cargoNixExpr)")
+    lockfileTargetInventory=$(nix-instantiate --eval --strict --json --read-write-mode \
+      --option plugin-files "${plugin}/lib/nix/plugins" \
+      --expr "($targetInventoryExpr) ($lockfileCargoNixExpr)")
+    [[ "$lockfileTargetInventory" == "$metadataTargetInventory" ]]
 
     first_drv=$(instantiate "($cargoNixExpr).workspaceMembers.executable-app.executableTargets.bins.first-bin")
     second_drv=$(instantiate "($cargoNixExpr).workspaceMembers.executable-app.executableTargets.bins.second-bin")

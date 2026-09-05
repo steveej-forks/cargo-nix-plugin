@@ -457,6 +457,7 @@ fn discover_bin_targets(
             by_name.insert(target.name.clone(), target);
         });
     }
+    let mut explicit_targets = BTreeMap::new();
     for item in toml
         .get("bin")
         .and_then(|v| v.as_array())
@@ -466,14 +467,14 @@ fn discover_bin_targets(
         let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        let discovered = by_name.remove(name);
+        let discovered = by_name.get(name);
         let path = item
             .get("path")
             .and_then(|v| v.as_str())
             .map(String::from)
-            .or_else(|| discovered.as_ref().map(|target| target.path.clone()))
+            .or_else(|| discovered.map(|target| target.path.clone()))
             .unwrap_or_else(|| format!("src/bin/{name}.rs"));
-        by_name.insert(
+        explicit_targets.insert(
             name.to_string(),
             BinTarget {
                 name: name.to_string(),
@@ -482,6 +483,15 @@ fn discover_bin_targets(
             },
         );
     }
+    let explicit_paths: HashSet<PathBuf> = explicit_targets
+        .values()
+        .map(|target| normalize_path(&manifest_dir.join(&target.path)))
+        .collect();
+    by_name.retain(|name, target| {
+        !explicit_targets.contains_key(name)
+            && !explicit_paths.contains(&normalize_path(&manifest_dir.join(&target.path)))
+    });
+    by_name.extend(explicit_targets);
     by_name.into_values().collect()
 }
 
@@ -506,6 +516,7 @@ fn discover_example_targets(
             by_name.insert(target.name.clone(), target);
         }
     }
+    let mut explicit_targets = BTreeMap::new();
     for item in toml
         .get("example")
         .and_then(|v| v.as_array())
@@ -515,14 +526,14 @@ fn discover_example_targets(
         let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
             continue;
         };
-        let discovered = by_name.remove(name);
+        let discovered = by_name.get(name);
         let path = item
             .get("path")
             .and_then(|v| v.as_str())
             .map(String::from)
-            .or_else(|| discovered.as_ref().map(|target| target.path.clone()))
+            .or_else(|| discovered.map(|target| target.path.clone()))
             .unwrap_or_else(|| format!("examples/{name}.rs"));
-        by_name.insert(
+        explicit_targets.insert(
             name.to_string(),
             ExampleTarget {
                 name: name.to_string(),
@@ -531,6 +542,15 @@ fn discover_example_targets(
             },
         );
     }
+    let explicit_paths: HashSet<PathBuf> = explicit_targets
+        .values()
+        .map(|target| normalize_path(&manifest_dir.join(&target.path)))
+        .collect();
+    by_name.retain(|name, target| {
+        !explicit_targets.contains_key(name)
+            && !explicit_paths.contains(&normalize_path(&manifest_dir.join(&target.path)))
+    });
+    by_name.extend(explicit_targets);
     by_name.into_values().collect()
 }
 
@@ -1027,11 +1047,13 @@ mod tests {
             version = "0.1.0"
 
             [[bin]]
-            name = "tool"
+            name = "renamed-tool"
+            path = "src/bin/tool.rs"
             required-features = ["cli"]
 
             [[example]]
-            name = "demo"
+            name = "renamed-demo"
+            path = "examples/demo.rs"
             required-features = ["demo-feature"]
             "#,
         )
@@ -1047,7 +1069,7 @@ mod tests {
                     required_features: Vec::new(),
                 },
                 BinTarget {
-                    name: "tool".into(),
+                    name: "renamed-tool".into(),
                     path: "src/bin/tool.rs".into(),
                     required_features: vec!["cli".into()],
                 },
@@ -1062,14 +1084,14 @@ mod tests {
             root.example_targets,
             vec![
                 ExampleTarget {
-                    name: "demo".into(),
-                    path: "examples/demo.rs".into(),
-                    required_features: vec!["demo-feature".into()],
-                },
-                ExampleTarget {
                     name: "example-dir".into(),
                     path: "examples/example-dir/main.rs".into(),
                     required_features: Vec::new(),
+                },
+                ExampleTarget {
+                    name: "renamed-demo".into(),
+                    path: "examples/demo.rs".into(),
+                    required_features: vec!["demo-feature".into()],
                 },
             ]
         );
