@@ -26,6 +26,8 @@ pub struct BuildConfig {
     pub crate_bin: Vec<CrateBin>,
     #[serde(default)]
     pub has_crate_bin: bool,
+    #[serde(default)]
+    pub crate_example: Vec<CrateExample>,
     // Auto-target-discovery toggles, learned from Cargo.toml (not passed from Nix).
     #[serde(skip, default = "default_true")]
     pub autobins: bool,
@@ -48,6 +50,8 @@ pub struct BuildConfig {
     pub verbose: bool,
     #[serde(default)]
     pub build_tests: bool,
+    #[serde(default)]
+    pub build_examples: bool,
     pub debug_info: u8,
     pub terminal_artifacts: TerminalArtifacts,
     /// Installed lib output for this same package/configuration. Terminal
@@ -149,6 +153,15 @@ pub struct CrateBin {
     pub name: Option<String>,
     #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
+    pub required_features: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CrateExample {
+    pub name: String,
+    pub path: String,
     #[serde(default)]
     pub required_features: Vec<String>,
 }
