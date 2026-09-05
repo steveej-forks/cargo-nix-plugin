@@ -152,13 +152,13 @@ let
 
   # Probe the loaded plugin before calling it so skew surfaces as a
   # clear message, not a serde/attr error. `or 0` covers plugins
-  # predating the primop. Warn-only until the first real bump.
+  # predating the primop.
   resolverApiLevel = builtins.cargoNixApiLevel or 0;
   apiLevelGuard =
     if resolverApiLevel == apiLevel then
       x: x
     else
-      lib.warn ''
+      throw ''
         cargo-nix-plugin: API level mismatch.
           nix builtin resolver = ${toString resolverApiLevel}
           lib/default.nix      = ${toString apiLevel}
@@ -321,7 +321,7 @@ let
       cratePkgs: _isHost: defaultBuildRustCrateForPkgs cratePkgs;
 
   # Call the plugin builtin — auto-detect mode based on metadata presence
-  resolved = apiLevelGuard builtins.resolveCargoWorkspace (
+  resolvedRaw = apiLevelGuard builtins.resolveCargoWorkspace (
     {
       target = resolvedTarget;
       inherit rootFeatures noDefaultFeatures;
@@ -340,6 +340,48 @@ let
     // lib.optionalAttrs (gitSources' != { }) { gitSources = gitSources'; }
     // lib.optionalAttrs allowExternalPathDeps { inherit allowExternalPathDeps; }
   );
+
+  metadataExamplesByPackageId =
+    if metadata == null then
+      { }
+    else
+      let
+        packages = (builtins.fromJSON metadata).packages;
+        examplesFor =
+          name:
+          let
+            package = lib.findFirst (
+              candidate: candidate.name == name && candidate.source == null
+            ) null packages;
+            manifestDir = if package == null then "" else builtins.dirOf package.manifest_path;
+          in
+          if package == null then
+            [ ]
+          else
+            map (target: {
+              inherit (target) name;
+              path = lib.removePrefix "${manifestDir}/" target.src_path;
+              requiredFeatures = target."required-features" or [ ];
+            }) (builtins.filter (target: builtins.elem "example" target.kind) package.targets);
+      in
+      lib.mapAttrs' (
+        name: packageId: lib.nameValuePair packageId (examplesFor name)
+      ) resolvedRaw.workspaceMembers;
+
+  # API level 4 resolvers predating crateExample remain usable with explicit
+  # cargo metadata, whose target inventory is already an input to resolution.
+  resolved = resolvedRaw // {
+    crates = lib.mapAttrs (
+      packageId: crateInfo:
+      if crateInfo ? crateExample then
+        crateInfo
+      else
+        crateInfo
+        // {
+          crateExample = metadataExamplesByPackageId.${packageId} or [ ];
+        }
+    ) resolvedRaw.crates;
+  };
 
   # Union of all workspace members' features, used as rootFeatures for
   # the all-features re-resolve. The resolver drops features unknown to
@@ -741,8 +783,7 @@ in
       build = builtCrates.crates.${packageId};
       crateInfo = resolved.crates.${packageId};
       reusableRootLib = builtCrates.cratesLibOnly.${packageId};
-      hasLibrary =
-        (crateInfo.libPath or null) != null || (crateInfo.libCrateTypes or [ ]) != [ ];
+      hasLibrary = (crateInfo.libPath or null) != null || (crateInfo.libCrateTypes or [ ]) != [ ];
       terminalOverride = {
         terminalArtifacts = "discard";
       }
@@ -750,14 +791,55 @@ in
         inherit reusableRootLib;
       };
       testsDrv = build.override { buildTests = true; };
+      mkExecutableTarget =
+        kind: target:
+        let
+          requiredFeatures = target.requiredFeatures or [ ];
+          missingFeatures = builtins.filter (
+            feature: !(builtins.elem feature (crateInfo.resolvedDefaultFeatures or [ ]))
+          ) requiredFeatures;
+          targetDrv = build.override {
+            crateBin = if kind == "bin" then [ target ] else [ ];
+            crateExample = if kind == "example" then [ target ] else [ ];
+            buildExamples = kind == "example";
+            reusableRootLib = if hasLibrary then reusableRootLib else null;
+          };
+        in
+        assert lib.assertMsg (missingFeatures == [ ]) (
+          "cargo-nix-plugin: ${kind} target ${target.name} requires inactive features: "
+          + lib.concatStringsSep ", " missingFeatures
+        );
+        targetDrv.overrideAttrs (old: {
+          name = "${old.name}-${kind}-${target.name}";
+          passthru = (old.passthru or { }) // {
+            executableTarget = target // {
+              inherit kind;
+            };
+          };
+          meta = (old.meta or { }) // {
+            mainProgram = target.name;
+          };
+        });
     in
     {
       inherit packageId;
       # Raw resolver output for this member (name, version, libPath,
-      # crateBin, testTargets, source.path). Lets consumers synthesize
+      # crateBin, crateExample, testTargets, source.path). Lets consumers synthesize
       # cargo-metadata-shaped data without running cargo.
       inherit crateInfo;
       inherit build;
+      executableTargets = {
+        bins = builtins.listToAttrs (
+          map (target: lib.nameValuePair target.name (mkExecutableTarget "bin" target)) (
+            crateInfo.crateBin or [ ]
+          )
+        );
+        examples = builtins.listToAttrs (
+          map (target: lib.nameValuePair target.name (mkExecutableTarget "example" target)) (
+            crateInfo.crateExample or [ ]
+          )
+        );
+      };
       # Compile and link every production target, but retain only a small
       # success verdict and direct dependency references.
       verify = build.override terminalOverride;

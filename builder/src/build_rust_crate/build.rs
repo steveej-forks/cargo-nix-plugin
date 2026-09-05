@@ -46,7 +46,10 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     // construct `--extern` args. `install` overwrites with the scanned
     // `target/lib` artifact set. Under plain nix-build the early write is
     // unobservable (dependents only start after install).
-    if !config.build_tests && config.terminal_artifacts == TerminalArtifacts::Install {
+    if !config.build_tests
+        && config.terminal_artifacts == TerminalArtifacts::Install
+        && config.reusable_root_lib.is_empty()
+    {
         let lib_out = config
             .lib_path_output()
             .unwrap_or_else(|| config.out_path());
@@ -198,6 +201,12 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         bb.build(name, path, BinKind::Bin)?;
     }
 
+    if config.build_examples {
+        for (name, path) in resolve_examples(config)? {
+            bb.build(&name, &path, BinKind::Example)?;
+        }
+    }
+
     if config.build_tests {
         // Also build each bin as a --test harness (under $out/tests/) so
         // #[test] fns in src/main.rs / src/bin/ run; cargo tests [[bin]]
@@ -305,6 +314,7 @@ fn persist_bso_link_flags(
 #[derive(Clone, Copy)]
 enum BinKind {
     Bin,
+    Example,
     Test { harness: bool },
 }
 
@@ -323,11 +333,24 @@ impl BinBuilder<'_> {
         kind: BinKind,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let test = matches!(kind, BinKind::Test { .. });
+        let example = matches!(kind, BinKind::Example);
         echo_colored(&format!(
             "Building {}{name}",
-            if test { "test " } else { "" }
+            if test {
+                "test "
+            } else if example {
+                "example "
+            } else {
+                ""
+            }
         ));
-        let out_dir = if test { "target/tests" } else { "target/bin" };
+        let out_dir = if test {
+            "target/tests"
+        } else if example {
+            "target/examples"
+        } else {
+            "target/bin"
+        };
         fs::create_dir_all(out_dir)?;
 
         // Route build-script link-args by target kind (rustc-link-arg-bins/-bin=NAME
@@ -341,6 +364,7 @@ impl BinBuilder<'_> {
                 v
             }
             BinKind::Test { .. } => self.flags.bso_tests.clone(),
+            BinKind::Example => self.flags.bso_examples.clone(),
         };
         extra.extend_from_slice(self.lib_extern);
         let crate_name_ = name.replace('-', "_");
@@ -427,6 +451,37 @@ pub(super) fn resolve_bins(config: &BuildConfig) -> Vec<(String, String)> {
         bins.extend(super::configure::inferred_bins(&config.crate_name));
     }
     bins
+}
+
+pub(super) fn resolve_examples(
+    config: &BuildConfig,
+) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    let mut examples = Vec::new();
+    for example in &config.crate_example {
+        let missing: Vec<&str> = example
+            .required_features
+            .iter()
+            .filter(|feature| !config.crate_features_raw.contains(feature))
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Example {} requires inactive features: {}",
+                example.name,
+                missing.join(", ")
+            )
+            .into());
+        }
+        if !Path::new(&example.path).is_file() {
+            return Err(format!(
+                "failed to find file for example target {}: {}",
+                example.name, example.path
+            )
+            .into());
+        }
+        examples.push((example.name.clone(), example.path.clone()));
+    }
+    Ok(examples)
 }
 
 /// Merge explicit `[[test]]` with autotests-inferred targets, dedupe by

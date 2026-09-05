@@ -352,7 +352,12 @@ fn parse_member_manifest(
     let lib_path = lib
         .and_then(|l| l.get("path"))
         .and_then(|v| v.as_str())
-        .map(String::from);
+        .map(String::from)
+        .or_else(|| {
+            (pkg.get("autolib").and_then(|v| v.as_bool()).unwrap_or(true)
+                && manifest_dir.join("src/lib.rs").is_file())
+            .then(|| "src/lib.rs".to_string())
+        });
     let lib_name = lib
         .and_then(|l| l.get("name"))
         .and_then(|v| v.as_str())

@@ -92,6 +92,12 @@
             sampleProject = ./tests/sample-project;
           };
 
+          executable-targets-test = pkgs.callPackage ./tests/executable-targets-test.nix {
+            inherit plugin nix;
+            pluginSrc = ./.;
+            testProject = ./tests/executable-targets-project;
+          };
+
           offline-build-test = pkgs.callPackage ./tests/offline-build-test.nix {
             inherit plugin nix;
             pluginSrc = ./.;
