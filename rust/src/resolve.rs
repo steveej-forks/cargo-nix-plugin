@@ -59,6 +59,8 @@ pub struct CrateInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lib_name: Option<String>,
     pub crate_bin: Vec<BinTarget>,
+    #[serde(default)]
+    pub crate_example: Vec<ExampleTarget>,
     /// Integration-test targets (workspace members only): cargo's
     /// autodiscovery plus explicit `[[test]]` entries, for consumers that
     /// synthesize `cargo metadata` output (e.g. nextest reuse-build).
@@ -132,10 +134,22 @@ pub enum SourceInfo {
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct BinTarget {
     pub name: String,
     pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExampleTarget {
+    pub name: String,
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_features: Vec<String>,
 }
 
 /// Normalize package name: replace hyphens with underscores (as cargo does).
@@ -158,6 +172,30 @@ fn shorten_id(id: &PackageId, name_counts: &HashMap<String, usize>) -> String {
         }
     }
     repr.clone()
+}
+
+fn resolve_bin_targets(pkg: &Package) -> Vec<BinTarget> {
+    pkg.targets
+        .iter()
+        .filter(|target| target.kind.contains(&TargetKind::Bin))
+        .map(|target| BinTarget {
+            name: target.name.clone(),
+            path: relative_src_path(&target.src_path, &pkg.manifest_path),
+            required_features: target.required_features.clone(),
+        })
+        .collect()
+}
+
+fn resolve_example_targets(pkg: &Package) -> Vec<ExampleTarget> {
+    pkg.targets
+        .iter()
+        .filter(|target| target.kind.contains(&TargetKind::Example))
+        .map(|target| ExampleTarget {
+            name: target.name.clone(),
+            path: relative_src_path(&target.src_path, &pkg.manifest_path),
+            required_features: target.required_features.clone(),
+        })
+        .collect()
 }
 
 /// Resolve a full cargo workspace.
@@ -276,18 +314,14 @@ pub fn resolve_workspace(
         // External dependencies are only used as libraries; their binaries
         // often need additional dependencies (e.g. clap, y4m) that aren't
         // resolved because only the lib is depended upon.
-        let binaries: Vec<BinTarget> = if is_workspace_member {
-            pkg.targets
-                .iter()
-                .filter(|t| t.kind.contains(&TargetKind::Bin))
-                .map(|t| {
-                    let path = relative_src_path(&t.src_path, &pkg.manifest_path);
-                    BinTarget {
-                        name: t.name.clone(),
-                        path,
-                    }
-                })
-                .collect()
+        let binaries = if is_workspace_member {
+            resolve_bin_targets(pkg)
+        } else {
+            Vec::new()
+        };
+
+        let examples = if is_workspace_member {
+            resolve_example_targets(pkg)
         } else {
             Vec::new()
         };
@@ -361,6 +395,7 @@ pub fn resolve_workspace(
                 lib_path,
                 lib_name,
                 crate_bin: binaries,
+                crate_example: examples,
                 test_targets,
                 lib_crate_types,
                 links: pkg.links.clone(),
@@ -709,6 +744,10 @@ mod tests {
             "external dep rav1e should have no bin targets, got: {:?}",
             rav1e.crate_bin.iter().map(|b| &b.name).collect::<Vec<_>>()
         );
+        assert!(
+            rav1e.crate_example.is_empty(),
+            "external dep rav1e should have no example targets"
+        );
 
         // Workspace members should still have their bin targets
         for (name, pkg_id) in &result.workspace_members {
@@ -810,6 +849,69 @@ mod tests {
             "edition": "2021",
         }))
         .expect("failed to construct test Package")
+    }
+
+    fn package_with_executable_targets() -> Package {
+        serde_json::from_value(serde_json::json!({
+            "name": "target-fixture",
+            "version": "0.1.0",
+            "id": "path+file:///fixture#target-fixture@0.1.0",
+            "source": null,
+            "dependencies": [],
+            "targets": [
+                {
+                    "kind": ["bin"],
+                    "crate_types": ["bin"],
+                    "name": "fixture-bin",
+                    "src_path": "/fixture/src/main.rs",
+                    "edition": "2021",
+                    "required-features": ["cli"],
+                    "doc": true,
+                    "doctest": false,
+                    "test": true
+                },
+                {
+                    "kind": ["example"],
+                    "crate_types": ["bin"],
+                    "name": "fixture-example",
+                    "src_path": "/fixture/examples/demo.rs",
+                    "edition": "2021",
+                    "required-features": ["demo"],
+                    "doc": false,
+                    "doctest": false,
+                    "test": false
+                }
+            ],
+            "features": {
+                "cli": [],
+                "demo": []
+            },
+            "manifest_path": "/fixture/Cargo.toml",
+            "edition": "2021"
+        }))
+        .expect("failed to construct executable-target Package")
+    }
+
+    #[test]
+    fn resolves_bins_and_examples_as_distinct_target_kinds() {
+        let pkg = package_with_executable_targets();
+
+        assert_eq!(
+            resolve_bin_targets(&pkg),
+            vec![BinTarget {
+                name: "fixture-bin".into(),
+                path: "src/main.rs".into(),
+                required_features: vec!["cli".into()],
+            }]
+        );
+        assert_eq!(
+            resolve_example_targets(&pkg),
+            vec![ExampleTarget {
+                name: "fixture-example".into(),
+                path: "examples/demo.rs".into(),
+                required_features: vec!["demo".into()],
+            }]
+        );
     }
 
     /// Helper: given a package and resolved features, return the effective names
