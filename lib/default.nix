@@ -54,6 +54,9 @@
   # `cargo build --workspace --features member/feat`). An unknown member
   # name fails evaluation.
   rootFeatures ? [ ],
+  # Optional: workspace member names to seed as feature-resolution roots.
+  # Null preserves workspace-wide resolution.
+  rootPackages ? null,
   # Optional: disable default features on root packages.
   noDefaultFeatures ? false,
 
@@ -326,7 +329,7 @@ let
     {
       target = resolvedTarget;
       inherit hostTarget;
-      inherit rootFeatures noDefaultFeatures;
+      inherit rootPackages rootFeatures noDefaultFeatures;
     }
     // (
       if metadata != null then
