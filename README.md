@@ -393,9 +393,9 @@ hostTarget = {
 };
 ```
 
-The wrapper derives `target` from `stdenv.hostPlatform` and `hostTarget` from
-`stdenv.buildPlatform`. Resolver output provides `dependencies` for the target
-graph and `hostDependencies` for proc-macro and build-script closures.
+The wrapper derives `target` from `stdenv.hostPlatform` and `hostTarget` from `stdenv.buildPlatform`.
+Resolver output provides `dependencies` for the target graph and `hostDependencies` for proc-macro and build-script closures.
+It likewise provides required `resolvedDefaultFeatures` and `buildDependencies` for target instances, with `hostResolvedFeatures` and `hostBuildDependencies` for host instances.
 
 ## Custom cfgs
 

@@ -1,0 +1,11 @@
+[package]
+name = "middle"
+version = "0.1.0"
+
+[build-dependencies]
+target-build = { path = "../target-build", optional = true }
+host-build = { path = "../host-build", optional = true }
+
+[features]
+target-mode = ["dep:target-build"]
+host-mode = ["dep:host-build"]
