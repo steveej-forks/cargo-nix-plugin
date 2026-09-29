@@ -362,7 +362,7 @@ under `examples/` / `benches/` are not discovered.
 
 ## Target Platform
 
-The plugin accepts a target description attrset:
+The plugin accepts required target and host descriptions:
 
 ```nix
 target = {
@@ -371,9 +371,17 @@ target = {
   family = ["unix"]; pointer_width = "64"; endian = "little";
   unix = true; windows = false;
 };
+hostTarget = {
+  name = "x86_64-unknown-linux-gnu";
+  os = "linux"; arch = "x86_64"; vendor = "unknown"; env = "gnu";
+  family = ["unix"]; pointer_width = "64"; endian = "little";
+  unix = true; windows = false;
+};
 ```
 
-The wrapper auto-detects this from `stdenv.hostPlatform`.
+The wrapper derives `target` from `stdenv.hostPlatform` and `hostTarget` from
+`stdenv.buildPlatform`. Resolver output provides `dependencies` for the target
+graph and `hostDependencies` for proc-macro and build-script closures.
 
 ## Custom cfgs
 
@@ -414,9 +422,9 @@ compiles too — `extraCfgs` only affects dependency resolution.
   Cross-compilation to other target platforms is supported.
 
 - **API level**: `lib/` checks that the loaded plugin speaks the same
-  contract version before resolving and warns on mismatch (e.g. when the
-  plugin baked into your Nix lags the `lib/` checkout). The wrapper
-  result exposes both sides so you can turn that into a hard failure:
+  contract version before resolving and fails on mismatch (e.g. when the
+  plugin loaded by Nix lags the `lib/` checkout). The wrapper result exposes
+  both sides for callers that also assert the exact required version:
 
   ```nix
   let cargoNix = import ./lib { inherit pkgs; src = ./.; }; in

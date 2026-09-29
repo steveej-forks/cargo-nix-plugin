@@ -48,6 +48,7 @@ pub fn resolve_from_lockfile(
     cargo_home: &Path,
     crates_io_index: &str,
     target: &TargetDescription,
+    host_target: &TargetDescription,
     root_features: &[String],
     no_default_features: bool,
     git_sources: &HashMap<String, PathBuf>,
@@ -117,8 +118,15 @@ pub fn resolve_from_lockfile(
 
             workspace_members.insert(member.name.clone(), sid.clone());
 
-            let (dependencies, build_dependencies, dev_dependencies) =
-                resolve_member_deps(member, &pkg.dependencies, &lock_packages, &short_id, target);
+            let (dependencies, host_dependencies, build_dependencies, dev_dependencies) =
+                resolve_member_deps(
+                    member,
+                    &pkg.dependencies,
+                    &lock_packages,
+                    &short_id,
+                    target,
+                    host_target,
+                );
 
             crates.insert(
                 sid,
@@ -131,6 +139,7 @@ pub fn resolve_from_lockfile(
                         path: member.manifest_dir.clone(),
                     }),
                     dependencies,
+                    host_dependencies,
                     build_dependencies,
                     dev_dependencies,
                     features: member.features.clone(),
@@ -176,17 +185,18 @@ pub fn resolve_from_lockfile(
             // fields at build time, but procMacro is needed at eval time for
             // lib/default.nix's cross-compile routing.
             let mut manifest_member: Option<WorkspaceMember> = None;
-            let (dependencies, build_dependencies, features_btree) =
+            let (dependencies, host_dependencies, build_dependencies, features_btree) =
                 if let Some(ref version) = index_version {
-                    let (deps, build_deps) = resolve_index_deps(
+                    let (deps, host_deps, build_deps) = resolve_index_deps(
                         version,
                         &lock_packages,
                         &short_id,
                         &pkg.dependencies,
                         target,
+                        host_target,
                     );
                     let features = registry::features_for_version(version);
-                    (deps, build_deps, features.into_iter().collect())
+                    (deps, host_deps, build_deps, features.into_iter().collect())
                 } else if let Some(SourceInfo::Git { url, rev, .. }) = &source_info {
                     // Git dependency — read its Cargo.toml from the
                     // pre-fetched checkout the Nix wrapper handed us.
@@ -210,12 +220,13 @@ pub fn resolve_from_lockfile(
                             checkout_path.display()
                         )
                     })?;
-                    let (deps, build_deps, _) = resolve_member_deps(
+                    let (deps, host_deps, build_deps, _) = resolve_member_deps(
                         member,
                         &pkg.dependencies,
                         &lock_packages,
                         &short_id,
                         target,
+                        host_target,
                     );
                     // Re-derive source_info with the sub-path now that we
                     // know which sub-directory holds this crate.
@@ -231,7 +242,7 @@ pub fn resolve_from_lockfile(
                         sub_path,
                     });
                     manifest_member = Some(member.clone());
-                    (deps, build_deps, member.features.clone())
+                    (deps, host_deps, build_deps, member.features.clone())
                 } else if pkg.source.is_none() {
                     // Local path dependency that is NOT a [workspace] member.
                     // `parse_workspace` discovered it by following `path = "..."`
@@ -267,20 +278,21 @@ pub fn resolve_from_lockfile(
                             canonical_ws_root.display(),
                         ));
                     }
-                    let (deps, build_deps, _) = resolve_member_deps(
+                    let (deps, host_deps, build_deps, _) = resolve_member_deps(
                         member,
                         &pkg.dependencies,
                         &lock_packages,
                         &short_id,
                         target,
+                        host_target,
                     );
                     source_info = Some(SourceInfo::Local {
                         path: member.manifest_dir.clone(),
                     });
                     manifest_member = Some(member.clone());
-                    (deps, build_deps, member.features.clone())
+                    (deps, host_deps, build_deps, member.features.clone())
                 } else {
-                    (Vec::new(), Vec::new(), BTreeMap::new())
+                    (Vec::new(), Vec::new(), Vec::new(), BTreeMap::new())
                 };
 
             // For git and path deps we parsed the manifest ourselves — don't
@@ -297,6 +309,7 @@ pub fn resolve_from_lockfile(
                     sha256,
                     source: source_info,
                     dependencies,
+                    host_dependencies,
                     build_dependencies,
                     dev_dependencies: Vec::new(), // Not needed for external crates
                     features: features_btree,
@@ -330,6 +343,7 @@ pub fn resolve_from_lockfile(
         let deps_iter = info
             .dependencies
             .iter()
+            .chain(&info.host_dependencies)
             .chain(&info.build_dependencies)
             .chain(&info.dev_dependencies);
         let optional_deps = deps_iter
@@ -422,6 +436,7 @@ pub fn resolve_from_lockfile(
                     .contains(&(pkg_id.clone(), dep.local_name().to_string()))
         };
         info.dependencies.retain(&keep);
+        info.host_dependencies.retain(&keep);
         info.build_dependencies.retain(&keep);
         info.dev_dependencies.retain(&keep);
     }
@@ -484,15 +499,18 @@ fn resolve_member_deps(
     lock_packages: &[LockPackage],
     short_id: &ShortId,
     target: &TargetDescription,
-) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
-    let resolve_dep_list = |manifest_deps: &[ManifestDep]| -> Vec<DepInfo> {
+    host_target: &TargetDescription,
+) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
+    let resolve_dep_list = |manifest_deps: &[ManifestDep],
+                            platform_target: &TargetDescription|
+     -> Vec<DepInfo> {
         manifest_deps
             .iter()
             .filter(|dep| {
                 // Filter by platform
                 if let Some(ref target_str) = dep.target {
                     if let Ok(platform) = cargo_platform::Platform::from_str(target_str) {
-                        return matches_target(&platform, target);
+                        return matches_target(&platform, platform_target);
                     }
                 }
                 true
@@ -531,11 +549,12 @@ fn resolve_member_deps(
             .collect()
     };
 
-    let deps = resolve_dep_list(&member.dependencies);
-    let build_deps = resolve_dep_list(&member.build_dependencies);
-    let dev_deps = resolve_dep_list(&member.dev_dependencies);
+    let deps = resolve_dep_list(&member.dependencies, target);
+    let host_deps = resolve_dep_list(&member.dependencies, host_target);
+    let build_deps = resolve_dep_list(&member.build_dependencies, host_target);
+    let dev_deps = resolve_dep_list(&member.dev_dependencies, target);
 
-    (deps, build_deps, dev_deps)
+    (deps, host_deps, build_deps, dev_deps)
 }
 
 /// Resolve dependencies for an external crate using the registry index.
@@ -545,8 +564,10 @@ fn resolve_index_deps(
     short_id: &ShortId,
     lock_dep_refs: &[String],
     target: &TargetDescription,
-) -> (Vec<DepInfo>, Vec<DepInfo>) {
+    host_target: &TargetDescription,
+) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
     let mut deps = Vec::new();
+    let mut host_deps = Vec::new();
     let mut build_deps = Vec::new();
 
     for index_dep in index_version.dependencies() {
@@ -555,13 +576,25 @@ fn resolve_index_deps(
             continue;
         }
 
-        // Filter by platform
-        if let Some(ref target_str) = index_dep.target {
-            if let Ok(platform) = cargo_platform::Platform::from_str(target_str.as_str()) {
-                if !matches_target(&platform, target) {
-                    continue;
-                }
-            }
+        let parsed_platform = index_dep
+            .target
+            .as_ref()
+            .and_then(|target_str| cargo_platform::Platform::from_str(target_str.as_str()).ok());
+        let target_matches = parsed_platform
+            .as_ref()
+            .is_none_or(|platform| matches_target(platform, target));
+        let host_matches = parsed_platform
+            .as_ref()
+            .is_none_or(|platform| matches_target(platform, host_target));
+
+        let is_build = index_dep.kind == Some(tame_index::krate::DependencyKind::Build);
+        let matches_required_context = if is_build {
+            host_matches
+        } else {
+            target_matches || host_matches
+        };
+        if !matches_required_context {
+            continue;
         }
 
         // The actual package name on the registry
@@ -602,17 +635,23 @@ fn resolve_index_deps(
             optional: index_dep.is_optional(),
         };
 
-        if index_dep.kind == Some(tame_index::krate::DependencyKind::Build) {
+        if is_build {
             build_deps.push(dep_info);
         } else {
-            deps.push(dep_info);
+            if target_matches {
+                deps.push(dep_info.clone());
+            }
+            if host_matches {
+                host_deps.push(dep_info);
+            }
         }
     }
 
     deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
+    host_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     build_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
 
-    (deps, build_deps)
+    (deps, host_deps, build_deps)
 }
 
 /// Find a package in the lockfile by name AND semver requirement.
@@ -759,6 +798,102 @@ dependencies = [
                 sub_path: None,
             })
         );
+    }
+
+    #[test]
+    fn lockfile_dependencies_use_target_and_host_platforms() {
+        let manifest_dep = |name: &str, target: &str| ManifestDep {
+            name: name.to_string(),
+            package: None,
+            version_req: None,
+            optional: false,
+            default_features: true,
+            features: vec![],
+            target: Some(target.to_string()),
+            path: None,
+        };
+        let member = WorkspaceMember {
+            name: "root".to_string(),
+            version: "0.1.0".to_string(),
+            manifest_dir: "/test/root".to_string(),
+            dependencies: vec![
+                manifest_dep("unix-dep", "cfg(unix)"),
+                manifest_dep("wasm-dep", "cfg(target_arch = \"wasm32\")"),
+            ],
+            build_dependencies: vec![
+                manifest_dep("unix-build", "cfg(unix)"),
+                manifest_dep("wasm-build", "cfg(target_arch = \"wasm32\")"),
+            ],
+            dev_dependencies: vec![],
+            features: BTreeMap::new(),
+            edition: "2021".to_string(),
+            links: None,
+            proc_macro: false,
+            build_script: None,
+            lib_path: None,
+            lib_name: None,
+            lib_crate_types: vec![],
+            bin_targets: vec![],
+            test_targets: vec![],
+            authors: vec![],
+        };
+        let lock_packages: Vec<LockPackage> =
+            ["root", "unix-dep", "wasm-dep", "unix-build", "wasm-build"]
+                .into_iter()
+                .map(|name| LockPackage {
+                    name: name.to_string(),
+                    version: "0.1.0".to_string(),
+                    source: None,
+                    dependencies: vec![],
+                })
+                .collect();
+        let lock_dep_refs = lock_packages
+            .iter()
+            .skip(1)
+            .map(|package| package.name.clone())
+            .collect::<Vec<_>>();
+        let short_id = ShortId::new(&lock_packages);
+        let target = TargetDescription {
+            name: "wasm32-unknown-unknown".to_string(),
+            os: "unknown".to_string(),
+            arch: "wasm32".to_string(),
+            vendor: "unknown".to_string(),
+            env: "".to_string(),
+            abi: "".to_string(),
+            family: vec![],
+            pointer_width: "32".to_string(),
+            endian: "little".to_string(),
+            unix: false,
+            windows: false,
+            extra_cfgs: vec![],
+        };
+        let host_target = TargetDescription {
+            name: "x86_64-unknown-linux-gnu".to_string(),
+            os: "linux".to_string(),
+            arch: "x86_64".to_string(),
+            vendor: "unknown".to_string(),
+            env: "gnu".to_string(),
+            abi: "".to_string(),
+            family: vec!["unix".to_string()],
+            pointer_width: "64".to_string(),
+            endian: "little".to_string(),
+            unix: true,
+            windows: false,
+            extra_cfgs: vec![],
+        };
+
+        let (dependencies, host_dependencies, build_dependencies, _) = resolve_member_deps(
+            &member,
+            &lock_dep_refs,
+            &lock_packages,
+            &short_id,
+            &target,
+            &host_target,
+        );
+
+        assert_eq!(dependencies[0].name, "wasm-dep");
+        assert_eq!(host_dependencies[0].name, "unix-dep");
+        assert_eq!(build_dependencies[0].name, "unix-build");
     }
 
     /// Two renamed deps on the same package at different majors must each
@@ -984,6 +1119,7 @@ source = "git+https://example.com/repo?branch=main#abc123"
             tmp.path(), // cargo_home — unused, no registry crates
             "sparse+https://index.crates.io/",
             &target,
+            &target,
             &[],
             false,
             &git_sources,
@@ -1106,6 +1242,7 @@ version = "0.1.0"
             tmp.path(),
             "sparse+https://index.crates.io/",
             &target,
+            &target,
             &[],
             false,
             &HashMap::new(),
@@ -1171,6 +1308,7 @@ version = "0.1.0"
             &ws, // cargo_home — unused, no registry crates
             "sparse+https://index.crates.io/",
             &linux_target(),
+            &linux_target(),
             &[],
             false,
             &HashMap::new(),
@@ -1226,6 +1364,7 @@ version = "0.1.0"
             &cargo_lock,
             &ws,
             "sparse+https://index.crates.io/",
+            &linux_target(),
             &linux_target(),
             &[],
             false,
@@ -1296,6 +1435,7 @@ version = "0.1.0"
             tmp.path(),
             "sparse+https://index.crates.io/",
             &linux_target(),
+            &linux_target(),
             &[],
             false,
             &HashMap::new(),
@@ -1363,6 +1503,7 @@ version = "0.1.0"
             ws,
             "sparse+https://index.crates.io/",
             &linux_target(),
+            &linux_target(),
             &["shared".into(), "b/only-b".into()],
             true, // noDefaultFeatures — isolate the seeding under test
             &HashMap::new(),
@@ -1391,6 +1532,7 @@ version = "0.1.0"
             &cargo_lock,
             &ws,
             "sparse+https://index.crates.io/",
+            &linux_target(),
             &linux_target(),
             &["nope/x".into()],
             false,

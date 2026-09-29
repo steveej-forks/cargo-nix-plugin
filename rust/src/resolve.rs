@@ -19,7 +19,7 @@ use crate::lockfile::parse_lockfile;
 /// `resolved.apiLevel == apiLevel`, so consumers that statically link an
 /// older resolver into nix but evaluate a newer `lib/` get a clear error
 /// instead of a confusing attribute-missing failure deep in buildRustCrate.
-pub const API_LEVEL: u32 = 4;
+pub const API_LEVEL: u32 = 5;
 
 /// The result of resolving a cargo workspace.
 #[derive(Debug, Serialize, Deserialize)]
@@ -47,6 +47,7 @@ pub struct CrateInfo {
     pub sha256: Option<String>,
     pub source: Option<SourceInfo>,
     pub dependencies: Vec<DepInfo>,
+    pub host_dependencies: Vec<DepInfo>,
     pub build_dependencies: Vec<DepInfo>,
     pub dev_dependencies: Vec<DepInfo>,
     pub features: BTreeMap<String, Vec<String>>,
@@ -70,7 +71,7 @@ pub struct CrateInfo {
     pub authors: Vec<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DepInfo {
     pub name: String,
@@ -169,6 +170,7 @@ pub fn resolve_workspace(
     metadata_json: &str,
     cargo_lock: &str,
     target: &TargetDescription,
+    host_target: &TargetDescription,
 ) -> Result<WorkspaceResult, String> {
     let metadata: Metadata = serde_json::from_str(metadata_json)
         .map_err(|e| format!("Failed to parse metadata: {e}"))?;
@@ -239,14 +241,16 @@ pub fn resolve_workspace(
             .cloned();
 
         // Resolve dependencies by joining package deps with node deps
-        let (dependencies, build_dependencies, dev_dependencies) = resolve_dependencies(
-            pkg,
-            node,
-            &short_ids,
-            &pkgs_by_id,
-            target,
-            &resolved_features,
-        );
+        let (dependencies, host_dependencies, build_dependencies, dev_dependencies) =
+            resolve_dependencies(
+                pkg,
+                node,
+                &short_ids,
+                &pkgs_by_id,
+                target,
+                host_target,
+                &resolved_features,
+            );
 
         // Extract build targets
         let lib_target = pkg.targets.iter().find(|t| {
@@ -342,6 +346,7 @@ pub fn resolve_workspace(
                 sha256,
                 source,
                 dependencies,
+                host_dependencies,
                 build_dependencies,
                 // Dev dependencies are only useful for workspace members
                 // (to run tests); external crates never have their tests run.
@@ -493,14 +498,16 @@ fn resolve_dependencies(
     short_ids: &HashMap<&PackageId, String>,
     pkgs_by_id: &HashMap<&PackageId, &Package>,
     target: &TargetDescription,
+    host_target: &TargetDescription,
     resolved_features: &[String],
-) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
+) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
     let mut deps = Vec::new();
+    let mut host_deps = Vec::new();
     let mut build_deps = Vec::new();
     let mut dev_deps = Vec::new();
 
     let Some(node) = node else {
-        return (deps, build_deps, dev_deps);
+        return (deps, host_deps, build_deps, dev_deps);
     };
 
     let activated_opt_deps = activated_optional_deps(pkg, resolved_features);
@@ -518,11 +525,22 @@ fn resolve_dependencies(
     }
 
     for dep in &pkg.dependencies {
-        // Check platform condition
-        if let Some(ref platform) = dep.target {
-            if !matches_target(platform, target) {
-                continue;
-            }
+        let target_matches = dep
+            .target
+            .as_ref()
+            .is_none_or(|platform| matches_target(platform, target));
+        let host_matches = dep
+            .target
+            .as_ref()
+            .is_none_or(|platform| matches_target(platform, host_target));
+
+        let matches_required_context = match dep.kind {
+            DependencyKind::Build => host_matches,
+            DependencyKind::Development => target_matches,
+            _ => target_matches || host_matches,
+        };
+        if !matches_required_context {
+            continue;
         }
 
         // Skip optional deps that are not activated by resolved features.
@@ -581,16 +599,24 @@ fn resolve_dependencies(
         match dep.kind {
             DependencyKind::Build => build_deps.push(dep_info),
             DependencyKind::Development => dev_deps.push(dep_info),
-            _ => deps.push(dep_info),
+            _ => {
+                if target_matches {
+                    deps.push(dep_info.clone());
+                }
+                if host_matches {
+                    host_deps.push(dep_info);
+                }
+            }
         }
     }
 
     // Sort for deterministic output
     deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
+    host_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     build_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     dev_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
 
-    (deps, build_deps, dev_deps)
+    (deps, host_deps, build_deps, dev_deps)
 }
 
 /// Get a source file path relative to the package directory.
@@ -624,12 +650,29 @@ mod tests {
         }
     }
 
+    fn wasm32_unknown_unknown() -> TargetDescription {
+        TargetDescription {
+            name: "wasm32-unknown-unknown".to_string(),
+            os: "unknown".to_string(),
+            arch: "wasm32".to_string(),
+            vendor: "unknown".to_string(),
+            env: "".to_string(),
+            abi: "".to_string(),
+            family: vec![],
+            pointer_width: "32".to_string(),
+            endian: "little".to_string(),
+            unix: false,
+            windows: false,
+            extra_cfgs: vec![],
+        }
+    }
+
     #[test]
     fn resolve_torture_workspace() {
         let metadata = include_str!("../tests/fixtures/metadata.json");
         let cargo_lock = include_str!("../tests/fixtures/Cargo.lock");
 
-        let result = resolve_workspace(metadata, cargo_lock, &linux_x86_64())
+        let result = resolve_workspace(metadata, cargo_lock, &linux_x86_64(), &linux_x86_64())
             .expect("resolve_workspace failed");
 
         // 1798 packages in metadata, should have entries for all of them
@@ -695,7 +738,7 @@ mod tests {
         let metadata = include_str!("../tests/fixtures/metadata.json");
         let cargo_lock = include_str!("../tests/fixtures/Cargo.lock");
 
-        let result = resolve_workspace(metadata, cargo_lock, &linux_x86_64())
+        let result = resolve_workspace(metadata, cargo_lock, &linux_x86_64(), &linux_x86_64())
             .expect("resolve_workspace failed");
 
         let rav1e = result
@@ -730,7 +773,7 @@ mod tests {
         let metadata = include_str!("../tests/fixtures/metadata.json");
         let cargo_lock = include_str!("../tests/fixtures/Cargo.lock");
 
-        let result = resolve_workspace(metadata, cargo_lock, &linux_x86_64())
+        let result = resolve_workspace(metadata, cargo_lock, &linux_x86_64(), &linux_x86_64())
             .expect("resolve_workspace failed");
 
         let member_ids: std::collections::HashSet<&str> = result
@@ -810,6 +853,146 @@ mod tests {
             "edition": "2021",
         }))
         .expect("failed to construct test Package")
+    }
+
+    fn make_named_package(name: &str) -> Package {
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "version": "0.1.0",
+            "id": format!("path+file:///test/{name}#{name}@0.1.0"),
+            "source": null,
+            "dependencies": [],
+            "targets": [{
+                "kind": ["lib"],
+                "crate_types": ["lib"],
+                "name": name,
+                "src_path": format!("/test/{name}/src/lib.rs"),
+                "edition": "2021",
+                "doc": true,
+                "doctest": true,
+                "test": true
+            }],
+            "features": {},
+            "manifest_path": format!("/test/{name}/Cargo.toml"),
+            "edition": "2021",
+        }))
+        .expect("failed to construct named test Package")
+    }
+
+    fn make_node(pkg: &Package, dependencies: &[&Package]) -> cargo_metadata::Node {
+        serde_json::from_value(serde_json::json!({
+            "id": pkg.id,
+            "dependencies": dependencies.iter().map(|dependency| &dependency.id).collect::<Vec<_>>(),
+            "deps": dependencies.iter().map(|dependency| serde_json::json!({
+                "name": dependency.name,
+                "pkg": dependency.id,
+                "dep_kinds": [{ "kind": null, "target": null }]
+            })).collect::<Vec<_>>(),
+            "features": []
+        }))
+        .expect("failed to construct test Node")
+    }
+
+    fn resolve_test_dependencies(
+        pkg: &Package,
+        node: &cargo_metadata::Node,
+        dependency_packages: &[&Package],
+        target: &TargetDescription,
+        host_target: &TargetDescription,
+    ) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
+        let short_ids: HashMap<&PackageId, String> = dependency_packages
+            .iter()
+            .map(|dependency| (&dependency.id, dependency.name.to_string()))
+            .collect();
+        let pkgs_by_id: HashMap<&PackageId, &Package> = dependency_packages
+            .iter()
+            .map(|dependency| (&dependency.id, *dependency))
+            .collect();
+        let node_ref = node;
+
+        resolve_dependencies(
+            pkg,
+            Some(&node_ref),
+            &short_ids,
+            &pkgs_by_id,
+            target,
+            host_target,
+            &[],
+        )
+    }
+
+    fn dependency_names(dependencies: &[DepInfo]) -> Vec<&str> {
+        dependencies
+            .iter()
+            .map(|dependency| dependency.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn native_host_dependencies_equal_target_dependencies() {
+        let unix_dep = make_named_package("unix-dep");
+        let wasm_dep = make_named_package("wasm-dep");
+        let mut pkg = make_package(&[("unix-dep", None, false), ("wasm-dep", None, false)], &[]);
+        pkg.dependencies[0].target = Some("cfg(unix)".parse().expect("valid cfg"));
+        pkg.dependencies[1].target =
+            Some("cfg(target_arch = \"wasm32\")".parse().expect("valid cfg"));
+        let node = make_node(&pkg, &[&unix_dep, &wasm_dep]);
+        let linux = linux_x86_64();
+
+        let (dependencies, host_dependencies, _, _) =
+            resolve_test_dependencies(&pkg, &node, &[&unix_dep, &wasm_dep], &linux, &linux);
+
+        assert_eq!(dependency_names(&dependencies), ["unix-dep"]);
+        assert_eq!(dependency_names(&host_dependencies), ["unix-dep"]);
+    }
+
+    #[test]
+    fn host_dependencies_use_host_platform_conditions() {
+        let unix_dep = make_named_package("unix-dep");
+        let wasm_dep = make_named_package("wasm-dep");
+        let mut pkg = make_package(&[("unix-dep", None, false), ("wasm-dep", None, false)], &[]);
+        pkg.dependencies[0].target = Some("cfg(unix)".parse().expect("valid cfg"));
+        pkg.dependencies[1].target =
+            Some("cfg(target_arch = \"wasm32\")".parse().expect("valid cfg"));
+        let node = make_node(&pkg, &[&unix_dep, &wasm_dep]);
+
+        let (dependencies, host_dependencies, _, _) = resolve_test_dependencies(
+            &pkg,
+            &node,
+            &[&unix_dep, &wasm_dep],
+            &wasm32_unknown_unknown(),
+            &linux_x86_64(),
+        );
+
+        assert_eq!(dependency_names(&dependencies), ["wasm-dep"]);
+        assert_eq!(dependency_names(&host_dependencies), ["unix-dep"]);
+    }
+
+    #[test]
+    fn build_dependencies_use_host_platform_conditions() {
+        let unix_build = make_named_package("unix-build");
+        let wasm_build = make_named_package("wasm-build");
+        let mut pkg = make_package(
+            &[("unix-build", None, false), ("wasm-build", None, false)],
+            &[],
+        );
+        for dependency in &mut pkg.dependencies {
+            dependency.kind = DependencyKind::Build;
+        }
+        pkg.dependencies[0].target = Some("cfg(unix)".parse().expect("valid cfg"));
+        pkg.dependencies[1].target =
+            Some("cfg(target_arch = \"wasm32\")".parse().expect("valid cfg"));
+        let node = make_node(&pkg, &[&unix_build, &wasm_build]);
+
+        let (_, _, build_dependencies, _) = resolve_test_dependencies(
+            &pkg,
+            &node,
+            &[&unix_build, &wasm_build],
+            &wasm32_unknown_unknown(),
+            &linux_x86_64(),
+        );
+
+        assert_eq!(dependency_names(&build_dependencies), ["unix-build"]);
     }
 
     /// Helper: given a package and resolved features, return the effective names
