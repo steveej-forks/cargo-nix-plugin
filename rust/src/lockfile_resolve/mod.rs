@@ -805,6 +805,7 @@ dependencies = [
             lib_name: None,
             lib_crate_types: vec![],
             bin_targets: vec![],
+            example_targets: vec![],
             test_targets: vec![],
             authors: vec![],
         };
