@@ -44,6 +44,20 @@ cargoNix = cargo-nix-plugin.lib {
 };
 ```
 
+Explicit metadata normally preserves Cargo's workspace-wide feature result. To
+resolve features from selected workspace members instead, provide those members
+as `rootPackages` and pass their package-scoped features through `rootFeatures`:
+
+```nix
+rootPackages = [ "web-app" ];
+rootFeatures = [ "web-app/hydrate" ];
+noDefaultFeatures = true;
+```
+
+The metadata dependency nodes remain the package-identity graph. Evaluation
+fails if the selected feature resolution activates an edge that the metadata
+run did not include.
+
 The plugin reads `Cargo.lock` plus the sparse registry index directly — no
 `cargo` binary, no crate sources at eval time. On first use it fetches each
 crate's index entry (a few hundred bytes) into `$CARGO_HOME` and reuses it

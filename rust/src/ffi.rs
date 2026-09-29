@@ -32,6 +32,9 @@ struct PluginInput {
     manifest_path: Option<String>,
     target: TargetDescription,
     host_target: TargetDescription,
+    /// Workspace members to seed as feature-resolution roots.
+    #[serde(default)]
+    root_packages: Option<Vec<String>>,
     /// Features to enable on the root package.
     #[serde(default)]
     root_features: Vec<String>,
@@ -74,7 +77,15 @@ fn validate_and_resolve(input: &PluginInput) -> Result<crate::resolve::Workspace
                 .cargo_lock
                 .as_deref()
                 .ok_or("'cargoLock' is required when 'metadata' is provided.")?;
-            resolve_workspace(metadata, cargo_lock, &input.target, &input.host_target)
+            resolve_workspace(
+                metadata,
+                cargo_lock,
+                &input.target,
+                &input.host_target,
+                input.root_packages.as_deref(),
+                &input.root_features,
+                input.no_default_features,
+            )
         }
         // Mode 2: lockfile resolve from Cargo.lock + registry index
         (None, Some(manifest_path)) => {
@@ -106,6 +117,7 @@ fn validate_and_resolve(input: &PluginInput) -> Result<crate::resolve::Workspace
                 &crates_io_index,
                 &input.target,
                 &input.host_target,
+                input.root_packages.as_deref(),
                 &input.root_features,
                 input.no_default_features,
                 &input.git_sources,
@@ -234,6 +246,7 @@ mod tests {
             manifest_path: Some(manifest_path.to_string()),
             target: linux_x86_64(),
             host_target: linux_x86_64(),
+            root_packages: None,
             root_features: vec![],
             no_default_features: false,
             cargo_home: None,

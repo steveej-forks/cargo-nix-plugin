@@ -49,6 +49,7 @@ pub fn resolve_from_lockfile(
     crates_io_index: &str,
     target: &TargetDescription,
     host_target: &TargetDescription,
+    root_packages: Option<&[String]>,
     root_features: &[String],
     no_default_features: bool,
     git_sources: &HashMap<String, PathBuf>,
@@ -371,45 +372,13 @@ pub fn resolve_from_lockfile(
         );
     }
 
-    // Roots: workspace members with requested features.
-    //
-    // root_features accepts two forms, mirroring `cargo build --workspace
-    // --features …` at the workspace root:
-    //   - "feat"      — seeded on every workspace member that defines it
-    //   - "pkg/feat"  — seeded on workspace member `pkg` only
-    // An unknown `pkg` is a hard error: previously the entry fell through
-    // expand_features' optional-dep branch and was discarded silently,
-    // leaving the target member with no features at all.
-    let mut bare: Vec<String> = Vec::new();
-    let mut scoped: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for entry in root_features {
-        match entry.split_once('/') {
-            Some((pkg, feat)) if workspace_members.contains_key(pkg) => {
-                scoped.entry(pkg).or_default().push(feat.to_string());
-            }
-            Some((pkg, _)) => {
-                return Err(format!(
-                    "rootFeatures entry {entry:?}: {pkg:?} is not a workspace member. \
-                     Use a bare feature name to enable it on every member, or the \
-                     correct member name for package-scoped selection."
-                ));
-            }
-            None => bare.push(entry.clone()),
-        }
-    }
-    let root_packages: Vec<(String, Vec<String>)> = workspace_members
-        .iter()
-        .map(|(name, pkg_id)| {
-            let mut features = bare.clone();
-            if let Some(extra) = scoped.get(name.as_str()) {
-                features.extend(extra.iter().cloned());
-            }
-            if !no_default_features {
-                features.push("default".to_string());
-            }
-            (pkg_id.clone(), features)
-        })
-        .collect();
+    let root_packages = feature_resolve::seed_root_packages(
+        &workspace_members,
+        root_packages,
+        root_features,
+        no_default_features,
+        &feature_packages,
+    )?;
 
     let resolution = feature_resolve::resolve_features(&feature_packages, &root_packages);
 
@@ -1120,6 +1089,7 @@ source = "git+https://example.com/repo?branch=main#abc123"
             "sparse+https://index.crates.io/",
             &target,
             &target,
+            None,
             &[],
             false,
             &git_sources,
@@ -1243,6 +1213,7 @@ version = "0.1.0"
             "sparse+https://index.crates.io/",
             &target,
             &target,
+            None,
             &[],
             false,
             &HashMap::new(),
@@ -1309,6 +1280,7 @@ version = "0.1.0"
             "sparse+https://index.crates.io/",
             &linux_target(),
             &linux_target(),
+            None,
             &[],
             false,
             &HashMap::new(),
@@ -1366,6 +1338,7 @@ version = "0.1.0"
             "sparse+https://index.crates.io/",
             &linux_target(),
             &linux_target(),
+            None,
             &[],
             false,
             &HashMap::new(),
@@ -1436,6 +1409,7 @@ version = "0.1.0"
             "sparse+https://index.crates.io/",
             &linux_target(),
             &linux_target(),
+            None,
             &[],
             false,
             &HashMap::new(),
@@ -1504,6 +1478,7 @@ version = "0.1.0"
             "sparse+https://index.crates.io/",
             &linux_target(),
             &linux_target(),
+            None,
             &["shared".into(), "b/only-b".into()],
             true, // noDefaultFeatures — isolate the seeding under test
             &HashMap::new(),
@@ -1520,6 +1495,108 @@ version = "0.1.0"
         assert_eq!(b, vec!["only-b", "shared"], "b got: {b:?}");
     }
 
+    #[test]
+    fn selected_root_excludes_sibling_requested_features() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path();
+        for directory in ["a/src", "b/src", "d/src"] {
+            std::fs::create_dir_all(ws.join(directory)).unwrap();
+        }
+        std::fs::write(
+            ws.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"a\", \"b\", \"d\"]\nresolver = \"2\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("a/Cargo.toml"),
+            r#"
+[package]
+name = "a"
+version = "0.1.0"
+[dependencies]
+d = { path = "../d", optional = true }
+[features]
+default = ["server"]
+server = ["dep:d"]
+hydrate = []
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("b/Cargo.toml"),
+            r#"
+[package]
+name = "b"
+version = "0.1.0"
+[dependencies]
+a = { path = "../a", default-features = false, features = ["server"] }
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("d/Cargo.toml"),
+            "[package]\nname = \"d\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        for member in ["a", "b", "d"] {
+            std::fs::write(ws.join(member).join("src/lib.rs"), "").unwrap();
+        }
+        let cargo_lock = r#"
+version = 4
+[[package]]
+name = "a"
+version = "0.1.0"
+dependencies = ["d"]
+[[package]]
+name = "b"
+version = "0.1.0"
+dependencies = ["a"]
+[[package]]
+name = "d"
+version = "0.1.0"
+"#;
+
+        let selected = resolve_from_lockfile(
+            ws,
+            cargo_lock,
+            ws,
+            "sparse+https://index.crates.io/",
+            &linux_target(),
+            &linux_target(),
+            Some(&["a".into()]),
+            &["a/hydrate".into()],
+            true,
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(selected.crates["a"].resolved_default_features, ["hydrate"]);
+        assert!(selected.crates["a"].dependencies.is_empty());
+        assert!(selected.crates["b"].resolved_default_features.is_empty());
+        assert!(selected.crates["d"].resolved_default_features.is_empty());
+
+        let workspace = resolve_from_lockfile(
+            ws,
+            cargo_lock,
+            ws,
+            "sparse+https://index.crates.io/",
+            &linux_target(),
+            &linux_target(),
+            None,
+            &[],
+            false,
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
+
+        assert!(workspace.crates["a"]
+            .resolved_default_features
+            .contains(&"server".to_string()));
+        assert_eq!(workspace.crates["a"].dependencies[0].package_id, "d");
+    }
+
     /// `rootFeatures = ["pkg/feat"]` where `pkg` is not a workspace member
     /// must error rather than silently resolve to nothing.
     #[test]
@@ -1534,6 +1611,7 @@ version = "0.1.0"
             "sparse+https://index.crates.io/",
             &linux_target(),
             &linux_target(),
+            None,
             &["nope/x".into()],
             false,
             &HashMap::new(),

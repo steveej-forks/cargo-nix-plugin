@@ -25,7 +25,6 @@ let
   result = builtins.resolveCargoWorkspace {
     inherit metadata cargoLock target;
     hostTarget = target;
-    rootFeatures = [ "default" ];
   };
 
   crateCount = builtins.length (builtins.attrNames result.crates);

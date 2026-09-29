@@ -50,6 +50,31 @@ pkgs.runCommand "cargo-nix-plugin-torture-test"
     [[ "$result" == *"members = 224"* ]] || { echo "FAIL: expected 224 members: $result"; exit 1; }
     [[ "$result" == *"hasBuild = true"* ]] || { echo "FAIL: missing build attr: $result"; exit 1; }
 
+    # Test: wrapper forwards selected roots
+    result=$(nix_eval '
+      let
+        pkgs = import ${pkgs.path} { system = "${pkgs.stdenv.hostPlatform.system}"; };
+        baseline = import ${pluginSrc}/lib {
+          inherit pkgs;
+          metadata = builtins.readFile "${testFixtures}/metadata.json";
+          cargoLock = builtins.readFile "${testFixtures}/Cargo.lock";
+          src = /dev/null;
+        };
+        selected = import ${pluginSrc}/lib {
+          inherit pkgs;
+          metadata = builtins.readFile "${testFixtures}/metadata.json";
+          cargoLock = builtins.readFile "${testFixtures}/Cargo.lock";
+          src = /dev/null;
+          rootPackages = [ "internal-crate-001" ];
+          noDefaultFeatures = true;
+        };
+        nonEmptyFeatureSets = cargoNix: builtins.length (builtins.filter
+          (crate: crate.resolvedDefaultFeatures != [ ])
+          (builtins.attrValues cargoNix.resolved.crates));
+      in nonEmptyFeatureSets selected < nonEmptyFeatureSets baseline
+    ')
+    [[ "$result" == "true" ]] || { echo "FAIL: selected root was not forwarded: $result"; exit 1; }
+
     # Test: build dependencies are built for build platform under cross-compilation
     result=$(nix_eval '
       let

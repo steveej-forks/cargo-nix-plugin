@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use crate::cfg_eval::{matches_target, TargetDescription};
+use crate::feature_resolve::{self, DepFeatureInfo, FeatureResolution, PackageFeatureInfo};
 use crate::lockfile::parse_lockfile;
 
 /// API level of the resolver output / `lib/default.nix` contract.
@@ -163,14 +164,16 @@ fn shorten_id(id: &PackageId, name_counts: &HashMap<String, usize>) -> String {
 
 /// Resolve a full cargo workspace.
 ///
-/// Feature selection must already be baked into `metadata_json` (via
-/// `cargo metadata --features ...`); this function consumes the resolved
-/// graph, it does not re-resolve.
+/// Cargo's resolved graph supplies package identities and the default feature
+/// result. Explicit root controls re-resolve features within that graph.
 pub fn resolve_workspace(
     metadata_json: &str,
     cargo_lock: &str,
     target: &TargetDescription,
     host_target: &TargetDescription,
+    root_packages: Option<&[String]>,
+    root_features: &[String],
+    no_default_features: bool,
 ) -> Result<WorkspaceResult, String> {
     let metadata: Metadata = serde_json::from_str(metadata_json)
         .map_err(|e| format!("Failed to parse metadata: {e}"))?;
@@ -215,6 +218,29 @@ pub fn resolve_workspace(
         }
     }
 
+    let explicit_feature_controls =
+        root_packages.is_some() || !root_features.is_empty() || no_default_features;
+    let feature_resolution = if explicit_feature_controls {
+        let feature_packages = metadata_feature_packages(
+            &metadata,
+            &nodes_by_id,
+            &short_ids,
+            &pkgs_by_id,
+            target,
+            host_target,
+        )?;
+        let roots = feature_resolve::seed_root_packages(
+            &workspace_members,
+            root_packages,
+            root_features,
+            no_default_features,
+            &feature_packages,
+        )?;
+        Some(feature_resolve::resolve_features(&feature_packages, &roots))
+    } else {
+        None
+    };
+
     // Determine root
     let root = resolve
         .root
@@ -230,10 +256,16 @@ pub fn resolve_workspace(
 
         let is_workspace_member = workspace_member_ids.contains(&pkg.id);
 
-        // Get resolved features from cargo's resolve
-        let resolved_features: Vec<String> = node
-            .map(|n| n.features.iter().map(|f| f.to_string()).collect())
-            .unwrap_or_default();
+        let resolved_features: Vec<String> = match &feature_resolution {
+            Some(resolution) => resolution
+                .features
+                .get(&short_id)
+                .map(|features| features.iter().cloned().collect())
+                .unwrap_or_default(),
+            None => node
+                .map(|n| n.features.iter().map(|f| f.to_string()).collect())
+                .unwrap_or_default(),
+        };
 
         let source = resolve_source(pkg);
         let sha256 = lockfile_hashes
@@ -247,10 +279,13 @@ pub fn resolve_workspace(
                 node,
                 &short_ids,
                 &pkgs_by_id,
-                target,
-                host_target,
+                DependencyContexts {
+                    target,
+                    host: host_target,
+                },
                 &resolved_features,
-            );
+                feature_resolution.as_ref(),
+            )?;
 
         // Extract build targets
         let lib_target = pkg.targets.iter().find(|t| {
@@ -492,54 +527,194 @@ fn activated_optional_deps(
     activated
 }
 
+fn metadata_feature_packages(
+    metadata: &Metadata,
+    nodes_by_id: &HashMap<&PackageId, &cargo_metadata::Node>,
+    short_ids: &HashMap<&PackageId, String>,
+    pkgs_by_id: &HashMap<&PackageId, &Package>,
+    target: &TargetDescription,
+    host_target: &TargetDescription,
+) -> Result<HashMap<String, PackageFeatureInfo>, String> {
+    let mut packages = HashMap::new();
+    let contexts = DependencyContexts {
+        target,
+        host: host_target,
+    };
+
+    for pkg in &metadata.packages {
+        let node = nodes_by_id.get(&pkg.id);
+        let node_deps = node.map(|node| node_dependency_lookup(node, pkgs_by_id));
+        let mut dependencies = Vec::new();
+        let mut optional_deps = std::collections::BTreeSet::new();
+
+        for dep in &pkg.dependencies {
+            if dep.kind == DependencyKind::Development || !dependency_matches_context(dep, contexts)
+            {
+                continue;
+            }
+
+            let local_name = dep.rename.as_ref().unwrap_or(&dep.name).to_string();
+            if dep.optional {
+                optional_deps.insert(local_name.clone());
+            }
+
+            let resolved_id = node_deps
+                .as_ref()
+                .and_then(|lookup| resolved_dependency_id(dep, lookup, pkgs_by_id));
+            let Some(resolved_id) = resolved_id else {
+                continue;
+            };
+            let package_id = short_ids
+                .get(resolved_id)
+                .cloned()
+                .unwrap_or_else(|| resolved_id.repr.clone());
+
+            dependencies.push(DepFeatureInfo {
+                name: local_name,
+                package_id,
+                uses_default_features: dep.uses_default_features,
+                features: dep.features.clone(),
+                optional: dep.optional,
+            });
+        }
+
+        packages.insert(
+            short_ids
+                .get(&pkg.id)
+                .cloned()
+                .unwrap_or_else(|| pkg.id.repr.clone()),
+            PackageFeatureInfo {
+                features: pkg
+                    .features
+                    .iter()
+                    .map(|(name, rules)| (name.clone(), rules.clone()))
+                    .collect(),
+                dependencies,
+                optional_deps,
+            },
+        );
+    }
+
+    Ok(packages)
+}
+
+#[derive(Clone, Copy)]
+struct DependencyContexts<'a> {
+    target: &'a TargetDescription,
+    host: &'a TargetDescription,
+}
+
+fn dependency_matches_context(
+    dep: &cargo_metadata::Dependency,
+    contexts: DependencyContexts<'_>,
+) -> bool {
+    let target_matches = dep
+        .target
+        .as_ref()
+        .is_none_or(|platform| matches_target(platform, contexts.target));
+    let host_matches = dep
+        .target
+        .as_ref()
+        .is_none_or(|platform| matches_target(platform, contexts.host));
+
+    match dep.kind {
+        DependencyKind::Build => host_matches,
+        DependencyKind::Development => target_matches,
+        _ => target_matches || host_matches,
+    }
+}
+
+fn node_dependency_lookup<'a>(
+    node: &'a cargo_metadata::Node,
+    pkgs_by_id: &HashMap<&PackageId, &Package>,
+) -> HashMap<String, Vec<&'a PackageId>> {
+    let mut lookup = HashMap::new();
+    for node_dep in &node.deps {
+        if let Some(dep_pkg) = pkgs_by_id.get(&node_dep.pkg) {
+            lookup
+                .entry(normalize_name(dep_pkg.name.as_ref()))
+                .or_insert_with(Vec::new)
+                .push(&node_dep.pkg);
+        }
+    }
+    lookup
+}
+
+fn resolved_dependency_id<'a>(
+    dep: &cargo_metadata::Dependency,
+    node_deps: &HashMap<String, Vec<&'a PackageId>>,
+    pkgs_by_id: &HashMap<&PackageId, &Package>,
+) -> Option<&'a PackageId> {
+    let candidates = node_deps.get(&normalize_name(&dep.name))?;
+    if candidates.len() == 1 {
+        return Some(candidates[0]);
+    }
+
+    candidates.iter().copied().find(|pkg_id| {
+        let Some(candidate_pkg) = pkgs_by_id.get(pkg_id) else {
+            return false;
+        };
+        let version = &candidate_pkg.version;
+        let stripped = semver::Version::new(version.major, version.minor, version.patch);
+        dep.req.matches(version) || dep.req.matches(&stripped)
+    })
+}
+
+type ResolvedDependencies = (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>);
+
 fn resolve_dependencies(
     pkg: &Package,
     node: Option<&&cargo_metadata::Node>,
     short_ids: &HashMap<&PackageId, String>,
     pkgs_by_id: &HashMap<&PackageId, &Package>,
-    target: &TargetDescription,
-    host_target: &TargetDescription,
+    contexts: DependencyContexts<'_>,
     resolved_features: &[String],
-) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
+    feature_resolution: Option<&FeatureResolution>,
+) -> Result<ResolvedDependencies, String> {
     let mut deps = Vec::new();
     let mut host_deps = Vec::new();
     let mut build_deps = Vec::new();
     let mut dev_deps = Vec::new();
 
     let Some(node) = node else {
-        return (deps, host_deps, build_deps, dev_deps);
+        return Ok((deps, host_deps, build_deps, dev_deps));
     };
 
-    let activated_opt_deps = activated_optional_deps(pkg, resolved_features);
+    let package_id = short_ids
+        .get(&pkg.id)
+        .map(String::as_str)
+        .unwrap_or(pkg.id.repr.as_str());
+    let package_is_reachable =
+        feature_resolution.is_none_or(|resolution| resolution.features.contains_key(package_id));
+    let activated_opt_deps = feature_resolution.map_or_else(
+        || activated_optional_deps(pkg, resolved_features),
+        |resolution| {
+            resolution
+                .active_optional_deps
+                .iter()
+                .filter_map(|(owner, dependency)| {
+                    (owner == package_id).then_some(dependency.clone())
+                })
+                .collect()
+        },
+    );
 
-    // Build a lookup of node deps: normalized name -> Vec<(PackageId, dep_name_in_node)>
-    let mut node_dep_lookup: HashMap<String, Vec<(&PackageId, &str)>> = HashMap::new();
-    for node_dep in &node.deps {
-        if let Some(dep_pkg) = pkgs_by_id.get(&node_dep.pkg) {
-            let normalized = normalize_name(dep_pkg.name.as_ref());
-            node_dep_lookup
-                .entry(normalized)
-                .or_default()
-                .push((&node_dep.pkg, &node_dep.name));
-        }
-    }
+    let node_dep_lookup = node_dependency_lookup(node, pkgs_by_id);
 
     for dep in &pkg.dependencies {
+        if feature_resolution.is_some() && dep.kind == DependencyKind::Development {
+            continue;
+        }
         let target_matches = dep
             .target
             .as_ref()
-            .is_none_or(|platform| matches_target(platform, target));
+            .is_none_or(|platform| matches_target(platform, contexts.target));
         let host_matches = dep
             .target
             .as_ref()
-            .is_none_or(|platform| matches_target(platform, host_target));
+            .is_none_or(|platform| matches_target(platform, contexts.host));
 
-        let matches_required_context = match dep.kind {
-            DependencyKind::Build => host_matches,
-            DependencyKind::Development => target_matches,
-            _ => target_matches || host_matches,
-        };
-        if !matches_required_context {
+        if !dependency_matches_context(dep, contexts) {
             continue;
         }
 
@@ -553,30 +728,24 @@ fn resolve_dependencies(
             }
         }
 
-        let normalized = normalize_name(&dep.name);
-        let resolved_pkg_id = node_dep_lookup.get(&normalized).and_then(|candidates| {
-            if candidates.len() == 1 {
-                Some(candidates[0].0)
-            } else {
-                // semver::VersionReq won't match a pre-release unless the
-                // req names one, but cargo can lock one for a plain req via
-                // [patch]/--precise/git. Fall back to the stripped version
-                // (like find_lock_dep_by_name_and_req) so the edge isn't
-                // silently dropped.
-                candidates.iter().find_map(|(pkg_id, _)| {
-                    let candidate_pkg = pkgs_by_id.get(pkg_id)?;
-                    let v = &candidate_pkg.version;
-                    let stripped = semver::Version::new(v.major, v.minor, v.patch);
-                    if dep.req.matches(v) || dep.req.matches(&stripped) {
-                        Some(*pkg_id)
-                    } else {
-                        None
-                    }
-                })
-            }
-        });
+        let resolved_pkg_id = resolved_dependency_id(dep, &node_dep_lookup, pkgs_by_id);
 
         let Some(resolved_id) = resolved_pkg_id else {
+            if feature_resolution.is_some() && package_is_reachable {
+                let effective = dep.rename.as_ref().unwrap_or(&dep.name);
+                let activating_features: Vec<&str> = resolved_features
+                    .iter()
+                    .filter(|feature| {
+                        activated_optional_deps(pkg, &[(*feature).clone()])
+                            .contains(effective.as_str())
+                    })
+                    .map(String::as_str)
+                    .collect();
+                return Err(format!(
+                    "root-scoped feature resolution for crate {:?} activates dependency {:?} through feature(s) {:?}, but that edge is absent from cargo metadata; include the activating feature in the metadata run",
+                    pkg.name, effective, activating_features
+                ));
+            }
             continue;
         };
 
@@ -616,7 +785,7 @@ fn resolve_dependencies(
     build_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     dev_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
 
-    (deps, host_deps, build_deps, dev_deps)
+    Ok((deps, host_deps, build_deps, dev_deps))
 }
 
 /// Get a source file path relative to the package directory.
@@ -667,13 +836,228 @@ mod tests {
         }
     }
 
+    fn root_scoped_metadata(include_optional_node_edge: bool) -> String {
+        let package =
+            |name: &str, dependencies: Vec<serde_json::Value>, features: serde_json::Value| {
+                serde_json::json!({
+                    "name": name,
+                    "version": "0.1.0",
+                    "id": format!("path+file:///test/{name}#{name}@0.1.0"),
+                    "source": null,
+                    "dependencies": dependencies,
+                    "targets": [{
+                        "kind": ["lib"],
+                        "crate_types": ["lib"],
+                        "name": name,
+                        "src_path": format!("/test/{name}/src/lib.rs"),
+                        "edition": "2021",
+                        "doc": true,
+                        "doctest": true,
+                        "test": true
+                    }],
+                    "features": features,
+                    "manifest_path": format!("/test/{name}/Cargo.toml"),
+                    "edition": "2021"
+                })
+            };
+        let dependency = |name: &str, optional: bool, features: Vec<&str>| {
+            serde_json::json!({
+                "name": name,
+                "source": null,
+                "req": "*",
+                "kind": null,
+                "optional": optional,
+                "uses_default_features": false,
+                "features": features,
+                "target": null,
+                "rename": null,
+                "registry": null,
+                "path": format!("/test/{name}")
+            })
+        };
+        let id = |name: &str| format!("path+file:///test/{name}#{name}@0.1.0");
+        let node_dep = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "pkg": id(name),
+                "dep_kinds": [{ "kind": null, "target": null }]
+            })
+        };
+        let a_node_deps = if include_optional_node_edge {
+            vec![node_dep("d")]
+        } else {
+            vec![]
+        };
+
+        serde_json::json!({
+            "packages": [
+                package(
+                    "a",
+                    vec![dependency("d", true, vec![])],
+                    serde_json::json!({
+                        "default": ["server"],
+                        "server": ["dep:d"],
+                        "hydrate": []
+                    })
+                ),
+                package(
+                    "b",
+                    vec![dependency("a", false, vec!["server"])],
+                    serde_json::json!({})
+                ),
+                package("d", vec![], serde_json::json!({})),
+                package(
+                    "u",
+                    vec![dependency("d", false, vec![])],
+                    serde_json::json!({})
+                )
+            ],
+            "workspace_members": [id("a"), id("b")],
+            "workspace_default_members": [id("a"), id("b")],
+            "resolve": {
+                "root": null,
+                "nodes": [
+                    {
+                        "id": id("a"),
+                        "dependencies": if include_optional_node_edge { vec![id("d")] } else { vec![] },
+                        "deps": a_node_deps,
+                        "features": ["default", "server"]
+                    },
+                    {
+                        "id": id("b"),
+                        "dependencies": [id("a")],
+                        "deps": [node_dep("a")],
+                        "features": []
+                    },
+                    {
+                        "id": id("d"),
+                        "dependencies": [],
+                        "deps": [],
+                        "features": []
+                    },
+                    {
+                        "id": id("u"),
+                        "dependencies": [],
+                        "deps": [],
+                        "features": []
+                    }
+                ]
+            },
+            "target_directory": "/test/target",
+            "build_directory": "/test/target",
+            "version": 1,
+            "workspace_root": "/test",
+            "metadata": null
+        })
+        .to_string()
+    }
+
+    const ROOT_SCOPED_CARGO_LOCK: &str = r#"
+version = 4
+[[package]]
+name = "a"
+version = "0.1.0"
+dependencies = ["d"]
+[[package]]
+name = "b"
+version = "0.1.0"
+dependencies = ["a"]
+[[package]]
+name = "d"
+version = "0.1.0"
+"#;
+
+    #[test]
+    fn selected_metadata_root_excludes_sibling_features() {
+        let result = resolve_workspace(
+            &root_scoped_metadata(true),
+            ROOT_SCOPED_CARGO_LOCK,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            Some(&["a".to_string()]),
+            &["a/hydrate".to_string()],
+            true,
+        )
+        .expect("selected-root resolution failed");
+
+        assert_eq!(result.crates["a"].resolved_default_features, ["hydrate"]);
+        assert!(result.crates["a"].dependencies.is_empty());
+        assert!(result.crates["b"].resolved_default_features.is_empty());
+        assert!(result.crates["d"].resolved_default_features.is_empty());
+        assert!(result.crates["u"].dependencies.is_empty());
+    }
+
+    #[test]
+    fn metadata_root_selection_rejects_unknown_root() {
+        let error = resolve_workspace(
+            &root_scoped_metadata(true),
+            ROOT_SCOPED_CARGO_LOCK,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            Some(&["unknown".to_string()]),
+            &[],
+            true,
+        )
+        .expect_err("unknown root must fail");
+
+        assert!(error.contains("unknown") && error.contains("workspace member"));
+    }
+
+    #[test]
+    fn metadata_root_selection_rejects_unsupported_feature() {
+        let error = resolve_workspace(
+            &root_scoped_metadata(true),
+            ROOT_SCOPED_CARGO_LOCK,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            Some(&["a".to_string()]),
+            &["a/missing".to_string()],
+            true,
+        )
+        .expect_err("unsupported root feature must fail");
+
+        assert!(error.contains("a/missing") && error.contains("not defined"));
+    }
+
+    #[test]
+    fn metadata_root_selection_rejects_missing_activated_edge() {
+        let error = resolve_workspace(
+            &root_scoped_metadata(false),
+            ROOT_SCOPED_CARGO_LOCK,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            Some(&["a".to_string()]),
+            &["a/server".to_string()],
+            true,
+        )
+        .expect_err("missing activated edge must fail");
+
+        assert!(error.contains("a"), "error must name the crate: {error}");
+        assert!(
+            error.contains("d"),
+            "error must name the dependency: {error}"
+        );
+        assert!(
+            error.contains("server"),
+            "error must name the activating feature: {error}"
+        );
+    }
+
     #[test]
     fn resolve_torture_workspace() {
         let metadata = include_str!("../tests/fixtures/metadata.json");
         let cargo_lock = include_str!("../tests/fixtures/Cargo.lock");
 
-        let result = resolve_workspace(metadata, cargo_lock, &linux_x86_64(), &linux_x86_64())
-            .expect("resolve_workspace failed");
+        let result = resolve_workspace(
+            metadata,
+            cargo_lock,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            None,
+            &[],
+            false,
+        )
+        .expect("resolve_workspace failed");
 
         // 1798 packages in metadata, should have entries for all of them
         assert!(
@@ -738,8 +1122,16 @@ mod tests {
         let metadata = include_str!("../tests/fixtures/metadata.json");
         let cargo_lock = include_str!("../tests/fixtures/Cargo.lock");
 
-        let result = resolve_workspace(metadata, cargo_lock, &linux_x86_64(), &linux_x86_64())
-            .expect("resolve_workspace failed");
+        let result = resolve_workspace(
+            metadata,
+            cargo_lock,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            None,
+            &[],
+            false,
+        )
+        .expect("resolve_workspace failed");
 
         let rav1e = result
             .crates
@@ -773,8 +1165,16 @@ mod tests {
         let metadata = include_str!("../tests/fixtures/metadata.json");
         let cargo_lock = include_str!("../tests/fixtures/Cargo.lock");
 
-        let result = resolve_workspace(metadata, cargo_lock, &linux_x86_64(), &linux_x86_64())
-            .expect("resolve_workspace failed");
+        let result = resolve_workspace(
+            metadata,
+            cargo_lock,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            None,
+            &[],
+            false,
+        )
+        .expect("resolve_workspace failed");
 
         let member_ids: std::collections::HashSet<&str> = result
             .workspace_members
@@ -915,10 +1315,14 @@ mod tests {
             Some(&node_ref),
             &short_ids,
             &pkgs_by_id,
-            target,
-            host_target,
+            DependencyContexts {
+                target,
+                host: host_target,
+            },
             &[],
+            None,
         )
+        .expect("test dependency resolution failed")
     }
 
     fn dependency_names(dependencies: &[DepInfo]) -> Vec<&str> {
