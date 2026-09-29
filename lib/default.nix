@@ -54,6 +54,9 @@
   # `cargo build --workspace --features member/feat`). An unknown member
   # name fails evaluation.
   rootFeatures ? [ ],
+  # Optional: workspace member names to seed as feature-resolution roots.
+  # Null preserves workspace-wide resolution.
+  rootPackages ? null,
   # Optional: disable default features on root packages.
   noDefaultFeatures ? false,
 
@@ -148,7 +151,7 @@ let
   # Contract version between this wrapper and the Rust resolver (input
   # attrset + WorkspaceResult). Must match API_LEVEL in
   # rust/src/resolve.rs; bump both on incompatible changes.
-  apiLevel = 4;
+  apiLevel = 5;
 
   # Probe the loaded plugin before calling it so skew surfaces as a
   # clear message, not a serde/attr error. `or 0` covers plugins
@@ -240,6 +243,7 @@ let
   resolvedTarget = (if target != null then target else defaultTarget) // {
     extra_cfgs = extraCfgs;
   };
+  hostTarget = makeDefaultTarget stdenv.buildPlatform;
 
   # --- git source prefetch ---
   # The resolver needs to read each git crate's Cargo.toml to learn its
@@ -324,7 +328,8 @@ let
   resolvedRaw = apiLevelGuard builtins.resolveCargoWorkspace (
     {
       target = resolvedTarget;
-      inherit rootFeatures noDefaultFeatures;
+      inherit hostTarget;
+      inherit rootPackages rootFeatures noDefaultFeatures;
     }
     // (
       if metadata != null then
@@ -407,6 +412,7 @@ let
           apiLevelGuard builtins.resolveCargoWorkspace (
             {
               target = resolvedTarget;
+              inherit hostTarget;
               rootFeatures = allWorkspaceFeatures;
               noDefaultFeatures = false;
               manifestPath = if manifestPath != null then manifestPath else "${src}/Cargo.toml";
@@ -507,7 +513,7 @@ let
       mkCrates =
         libOnly:
         lib.mapAttrs (
-          packageId: _: buildCrate resolved' libOnly self cratePkgs buildRustCrate packageId
+          packageId: _: buildCrate resolved' libOnly self cratePkgs isHost buildRustCrate packageId
         ) resolved'.crates;
 
       self = {
@@ -529,7 +535,7 @@ let
     self;
 
   buildCrate =
-    resolved': libOnly: self: cratePkgs: buildRustCrate: packageId:
+    resolved': libOnly: self: cratePkgs: isHost: buildRustCrate: packageId:
     let
       crateInfo = resolved'.crates.${packageId};
 
@@ -564,7 +570,7 @@ let
       # Dev-deps share the DepInfo shape so reuse depDrv; buildRustCrate
       # only folds them into --extern when buildTests=true so `.build`
       # stays byte-identical to a no-dev-deps build.
-      normalDeps = crateInfo.dependencies or [ ];
+      normalDeps = if isHost then crateInfo.hostDependencies else crateInfo.dependencies;
       devDeps = crateInfo.devDependencies or [ ];
       dependencies = map depDrv normalDeps;
       # Only the with-bins root ever has buildTests flipped on; lib-only
@@ -737,7 +743,7 @@ let
             isWorkspaceMember = lib.elem packageId workspaceMemberIds;
           in
           if isWorkspaceMember then
-            buildCrate resolved' false self cratePkgs clippyBuildRustCrate packageId
+            buildCrate resolved' false self cratePkgs isHost clippyBuildRustCrate packageId
           else
             normalBuilt.cratesLibOnly.${packageId}
         ) resolved'.crates;
@@ -990,7 +996,5 @@ in
   # Expose internals for debugging
   inherit resolved;
   inherit builtCrates;
-  # apiLevel = this lib/, resolverApiLevel = loaded plugin (0 if
-  # unknown). Lets callers hard-assert instead of relying on the warn.
   inherit apiLevel resolverApiLevel;
 }

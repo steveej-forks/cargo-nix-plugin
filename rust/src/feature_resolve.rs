@@ -39,6 +39,108 @@ pub struct FeatureResolution {
     pub active_optional_deps: HashSet<(String, String)>,
 }
 
+pub fn seed_root_packages(
+    workspace_members: &BTreeMap<String, String>,
+    selected_roots: Option<&[String]>,
+    root_features: &[String],
+    no_default_features: bool,
+    packages: &HashMap<String, PackageFeatureInfo>,
+) -> Result<Vec<(String, Vec<String>)>, String> {
+    let selected_names: BTreeSet<&str> = match selected_roots {
+        Some([]) => {
+            return Err("rootPackages must select at least one workspace member".to_string())
+        }
+        Some(names) => names.iter().map(String::as_str).collect(),
+        None => workspace_members.keys().map(String::as_str).collect(),
+    };
+
+    for name in &selected_names {
+        if !workspace_members.contains_key(*name) {
+            return Err(format!(
+                "rootPackages entry {name:?} is not a workspace member"
+            ));
+        }
+    }
+
+    let mut bare = BTreeSet::new();
+    let mut scoped: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for entry in root_features {
+        match entry.split_once('/') {
+            Some((package, _feature)) if !workspace_members.contains_key(package) => {
+                return Err(format!(
+                    "rootFeatures entry {entry:?}: {package:?} is not a workspace member"
+                ));
+            }
+            Some((package, _)) if !selected_names.contains(package) => {
+                return Err(format!(
+                    "rootFeatures entry {entry:?}: {package:?} is not selected by rootPackages"
+                ));
+            }
+            Some((package, feature)) => {
+                scoped.entry(package).or_default().insert(feature);
+            }
+            None => {
+                bare.insert(entry.as_str());
+            }
+        }
+    }
+
+    let mut matched_bare = BTreeSet::new();
+    let mut roots = Vec::new();
+    for name in selected_names {
+        let package_id = workspace_members
+            .get(name)
+            .expect("selected workspace member was validated");
+        let package = packages.get(package_id).ok_or_else(|| {
+            format!("workspace member {name:?} has no feature-resolution package record")
+        })?;
+        let mut features = BTreeSet::new();
+
+        for feature in &bare {
+            if package_supports_feature(package, feature) {
+                features.insert((*feature).to_string());
+                matched_bare.insert(*feature);
+            }
+        }
+        for feature in scoped.get(name).into_iter().flatten() {
+            if !package_supports_feature(package, feature) {
+                return Err(format!(
+                    "rootFeatures entry {name}/{feature}: feature {feature:?} is not defined by workspace member {name:?}"
+                ));
+            }
+            features.insert((*feature).to_string());
+        }
+        if !no_default_features {
+            features.insert("default".to_string());
+        }
+
+        roots.push((package_id.clone(), features.into_iter().collect()));
+    }
+
+    if let Some(feature) = bare.difference(&matched_bare).next() {
+        return Err(format!(
+            "rootFeatures entry {feature:?} is not defined by any selected workspace member"
+        ));
+    }
+
+    Ok(roots)
+}
+
+fn package_supports_feature(package: &PackageFeatureInfo, feature: &str) -> bool {
+    if package.features.contains_key(feature) {
+        return true;
+    }
+    if !package.optional_deps.contains(feature) {
+        return false;
+    }
+
+    !package
+        .features
+        .values()
+        .flatten()
+        .any(|rule| rule == &format!("dep:{feature}"))
+}
+
 /// `root_packages` are the workspace members with their initially requested features.
 /// Returns resolved features and active optional deps.
 pub fn resolve_features(
