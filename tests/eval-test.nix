@@ -24,6 +24,7 @@ let
 
   result = builtins.resolveCargoWorkspace {
     inherit metadata cargoLock target;
+    hostTarget = target;
     rootFeatures = [ "default" ];
   };
 
@@ -44,11 +45,15 @@ let
     !(builtins.elem id memberIds) && builtins.length (result.crates.${id}.devDependencies or [ ]) > 0
   ) (builtins.attrNames result.crates);
 
+  nativeDependencyMismatches = builtins.filter (
+    id: result.crates.${id}.dependencies != result.crates.${id}.hostDependencies
+  ) (builtins.attrNames result.crates);
+
   assertions = [
     {
       name = "api-level";
-      ok = (result.apiLevel or 0) >= 1;
-      msg = "Expected apiLevel >= 1, got ${toString (result.apiLevel or 0)}";
+      ok = (result.apiLevel or 0) == 5;
+      msg = "Expected apiLevel 5, got ${toString (result.apiLevel or 0)}";
     }
     {
       # Primop and embedded result.apiLevel both read API_LEVEL; a
@@ -88,6 +93,11 @@ let
       name = "external-crate-no-dev-deps";
       ok = builtins.length externalWithDevDeps == 0;
       msg = "external crates should have no devDependencies, found ${toString (builtins.length externalWithDevDeps)} with dev deps";
+    }
+    {
+      name = "native-host-dependencies-equal-target-dependencies";
+      ok = nativeDependencyMismatches == [ ];
+      msg = "native resolution produced different hostDependencies for ${toString (builtins.length nativeDependencyMismatches)} crates";
     }
   ];
 

@@ -80,6 +80,12 @@
             testFixtures = ./rust/tests/fixtures;
           };
 
+          api-skew-test = pkgs.callPackage ./tests/api-skew-test.nix {
+            inherit plugin nix;
+            pluginSrc = ./.;
+            sampleProject = ./tests/sample-project-nodeps;
+          };
+
           torture-test = pkgs.callPackage ./tests/torture-test.nix {
             inherit plugin nix;
             testFixtures = ./rust/tests/fixtures;
