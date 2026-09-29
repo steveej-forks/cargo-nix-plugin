@@ -50,9 +50,11 @@ pub struct CrateInfo {
     pub dependencies: Vec<DepInfo>,
     pub host_dependencies: Vec<DepInfo>,
     pub build_dependencies: Vec<DepInfo>,
+    pub host_build_dependencies: Vec<DepInfo>,
     pub dev_dependencies: Vec<DepInfo>,
     pub features: BTreeMap<String, Vec<String>>,
     pub resolved_default_features: Vec<String>,
+    pub host_resolved_features: Vec<String>,
     pub proc_macro: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
@@ -256,16 +258,25 @@ pub fn resolve_workspace(
 
         let is_workspace_member = workspace_member_ids.contains(&pkg.id);
 
-        let resolved_features: Vec<String> = match &feature_resolution {
-            Some(resolution) => resolution
-                .features
-                .get(&short_id)
-                .map(|features| features.iter().cloned().collect())
-                .unwrap_or_default(),
-            None => node
-                .map(|n| n.features.iter().map(|f| f.to_string()).collect())
-                .unwrap_or_default(),
-        };
+        let (resolved_features, host_resolved_features): (Vec<String>, Vec<String>) =
+            match &feature_resolution {
+                Some(resolution) => (
+                    resolution
+                        .features_for(&short_id, feature_resolve::FeatureContext::Target)
+                        .map(|features| features.iter().cloned().collect())
+                        .unwrap_or_default(),
+                    resolution
+                        .features_for(&short_id, feature_resolve::FeatureContext::Host)
+                        .map(|features| features.iter().cloned().collect())
+                        .unwrap_or_default(),
+                ),
+                None => {
+                    let features: Vec<String> = node
+                        .map(|n| n.features.iter().map(|f| f.to_string()).collect())
+                        .unwrap_or_default();
+                    (features.clone(), features)
+                }
+            };
 
         let source = resolve_source(pkg);
         let sha256 = lockfile_hashes
@@ -273,19 +284,27 @@ pub fn resolve_workspace(
             .cloned();
 
         // Resolve dependencies by joining package deps with node deps
-        let (dependencies, host_dependencies, build_dependencies, dev_dependencies) =
-            resolve_dependencies(
-                pkg,
-                node,
-                &short_ids,
-                &pkgs_by_id,
-                DependencyContexts {
-                    target,
-                    host: host_target,
-                },
-                &resolved_features,
-                feature_resolution.as_ref(),
-            )?;
+        let (
+            dependencies,
+            host_dependencies,
+            build_dependencies,
+            host_build_dependencies,
+            dev_dependencies,
+        ) = resolve_dependencies(
+            pkg,
+            node,
+            &short_ids,
+            &pkgs_by_id,
+            DependencyContexts {
+                target,
+                host: host_target,
+            },
+            ResolvedFeatureContexts {
+                target: &resolved_features,
+                host: &host_resolved_features,
+                resolution: feature_resolution.as_ref(),
+            },
+        )?;
 
         // Extract build targets
         let lib_target = pkg.targets.iter().find(|t| {
@@ -383,6 +402,7 @@ pub fn resolve_workspace(
                 dependencies,
                 host_dependencies,
                 build_dependencies,
+                host_build_dependencies,
                 // Dev dependencies are only useful for workspace members
                 // (to run tests); external crates never have their tests run.
                 dev_dependencies: if is_workspace_member {
@@ -396,6 +416,7 @@ pub fn resolve_workspace(
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect(),
                 resolved_default_features: resolved_features,
+                host_resolved_features,
                 proc_macro,
                 build: build_script,
                 lib_path,
@@ -548,8 +569,17 @@ fn metadata_feature_packages(
         let mut optional_deps = std::collections::BTreeSet::new();
 
         for dep in &pkg.dependencies {
-            if dep.kind == DependencyKind::Development || !dependency_matches_context(dep, contexts)
-            {
+            if dep.kind == DependencyKind::Development {
+                continue;
+            }
+            let (target_matches, host_matches) = dependency_platform_matches(dep, contexts);
+            let is_build = dep.kind == DependencyKind::Build;
+            let matches_an_owner_context = if is_build {
+                host_matches
+            } else {
+                target_matches || host_matches
+            };
+            if !matches_an_owner_context {
                 continue;
             }
 
@@ -568,6 +598,12 @@ fn metadata_feature_packages(
                 .get(resolved_id)
                 .cloned()
                 .unwrap_or_else(|| resolved_id.repr.clone());
+            let dep_is_proc_macro = pkgs_by_id.get(resolved_id).is_some_and(|package| {
+                package
+                    .targets
+                    .iter()
+                    .any(|target| target.kind.contains(&TargetKind::ProcMacro))
+            });
 
             dependencies.push(DepFeatureInfo {
                 name: local_name,
@@ -575,6 +611,10 @@ fn metadata_feature_packages(
                 uses_default_features: dep.uses_default_features,
                 features: dep.features.clone(),
                 optional: dep.optional,
+                matches_target: target_matches,
+                matches_host: host_matches,
+                is_build,
+                dep_is_proc_macro,
             });
         }
 
@@ -591,6 +631,10 @@ fn metadata_feature_packages(
                     .collect(),
                 dependencies,
                 optional_deps,
+                proc_macro: pkg
+                    .targets
+                    .iter()
+                    .any(|target| target.kind.contains(&TargetKind::ProcMacro)),
             },
         );
     }
@@ -604,10 +648,10 @@ struct DependencyContexts<'a> {
     host: &'a TargetDescription,
 }
 
-fn dependency_matches_context(
+fn dependency_platform_matches(
     dep: &cargo_metadata::Dependency,
     contexts: DependencyContexts<'_>,
-) -> bool {
+) -> (bool, bool) {
     let target_matches = dep
         .target
         .as_ref()
@@ -617,11 +661,7 @@ fn dependency_matches_context(
         .as_ref()
         .is_none_or(|platform| matches_target(platform, contexts.host));
 
-    match dep.kind {
-        DependencyKind::Build => host_matches,
-        DependencyKind::Development => target_matches,
-        _ => target_matches || host_matches,
-    }
+    (target_matches, host_matches)
 }
 
 fn node_dependency_lookup<'a>(
@@ -660,7 +700,19 @@ fn resolved_dependency_id<'a>(
     })
 }
 
-type ResolvedDependencies = (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>);
+type ResolvedDependencies = (
+    Vec<DepInfo>,
+    Vec<DepInfo>,
+    Vec<DepInfo>,
+    Vec<DepInfo>,
+    Vec<DepInfo>,
+);
+
+struct ResolvedFeatureContexts<'a> {
+    target: &'a [String],
+    host: &'a [String],
+    resolution: Option<&'a FeatureResolution>,
+}
 
 fn resolve_dependencies(
     pkg: &Package,
@@ -668,72 +720,82 @@ fn resolve_dependencies(
     short_ids: &HashMap<&PackageId, String>,
     pkgs_by_id: &HashMap<&PackageId, &Package>,
     contexts: DependencyContexts<'_>,
-    resolved_features: &[String],
-    feature_resolution: Option<&FeatureResolution>,
+    feature_contexts: ResolvedFeatureContexts<'_>,
 ) -> Result<ResolvedDependencies, String> {
     let mut deps = Vec::new();
     let mut host_deps = Vec::new();
     let mut build_deps = Vec::new();
+    let mut host_build_deps = Vec::new();
     let mut dev_deps = Vec::new();
 
     let Some(node) = node else {
-        return Ok((deps, host_deps, build_deps, dev_deps));
+        return Ok((deps, host_deps, build_deps, host_build_deps, dev_deps));
     };
 
     let package_id = short_ids
         .get(&pkg.id)
         .map(String::as_str)
         .unwrap_or(pkg.id.repr.as_str());
-    let package_is_reachable =
-        feature_resolution.is_none_or(|resolution| resolution.features.contains_key(package_id));
-    let activated_opt_deps = feature_resolution.map_or_else(
-        || activated_optional_deps(pkg, resolved_features),
-        |resolution| {
-            resolution
-                .active_optional_deps
-                .iter()
-                .filter_map(|(owner, dependency)| {
-                    (owner == package_id).then_some(dependency.clone())
-                })
-                .collect()
-        },
-    );
+    let legacy_activated_opt_deps = feature_contexts
+        .resolution
+        .is_none()
+        .then(|| activated_optional_deps(pkg, feature_contexts.target));
+    let package_is_reachable = |context| {
+        feature_contexts
+            .resolution
+            .is_none_or(|resolution| resolution.features_for(package_id, context).is_some())
+    };
+    let optional_dependency_is_active = |dependency: &str, context| {
+        feature_contexts.resolution.map_or_else(
+            || {
+                legacy_activated_opt_deps
+                    .as_ref()
+                    .is_some_and(|active| active.contains(dependency))
+            },
+            |resolution| resolution.optional_dependency_is_active(package_id, dependency, context),
+        )
+    };
 
     let node_dep_lookup = node_dependency_lookup(node, pkgs_by_id);
 
     for dep in &pkg.dependencies {
-        if feature_resolution.is_some() && dep.kind == DependencyKind::Development {
+        if feature_contexts.resolution.is_some() && dep.kind == DependencyKind::Development {
             continue;
         }
-        let target_matches = dep
-            .target
-            .as_ref()
-            .is_none_or(|platform| matches_target(platform, contexts.target));
-        let host_matches = dep
-            .target
-            .as_ref()
-            .is_none_or(|platform| matches_target(platform, contexts.host));
-
-        if !dependency_matches_context(dep, contexts) {
+        let (target_matches, host_matches) = dependency_platform_matches(dep, contexts);
+        if (dep.kind == DependencyKind::Build && !host_matches)
+            || (dep.kind != DependencyKind::Build && !target_matches && !host_matches)
+        {
             continue;
         }
 
-        // Skip optional deps that are not activated by resolved features.
-        // Use the effective name (rename if present, else package name) to
-        // disambiguate multiple deps with the same package name.
-        if dep.optional {
-            let effective = dep.rename.as_ref().unwrap_or(&dep.name);
-            if !activated_opt_deps.contains(effective.as_str()) {
-                continue;
-            }
-        }
+        let effective = dep.rename.as_ref().unwrap_or(&dep.name);
+        let target_optional_active = !dep.optional
+            || optional_dependency_is_active(effective, feature_resolve::FeatureContext::Target);
+        let host_optional_active = !dep.optional
+            || optional_dependency_is_active(effective, feature_resolve::FeatureContext::Host);
 
         let resolved_pkg_id = resolved_dependency_id(dep, &node_dep_lookup, pkgs_by_id);
 
         let Some(resolved_id) = resolved_pkg_id else {
-            if feature_resolution.is_some() && package_is_reachable {
-                let effective = dep.rename.as_ref().unwrap_or(&dep.name);
-                let activating_features: Vec<&str> = resolved_features
+            let target_edge_active =
+                match dep.kind {
+                    DependencyKind::Build => host_matches && target_optional_active,
+                    DependencyKind::Development => target_matches && target_optional_active,
+                    _ => target_matches && target_optional_active,
+                } && package_is_reachable(feature_resolve::FeatureContext::Target);
+            let host_edge_active = match dep.kind {
+                DependencyKind::Build => host_matches && host_optional_active,
+                DependencyKind::Development => false,
+                _ => host_matches && host_optional_active,
+            } && package_is_reachable(feature_resolve::FeatureContext::Host);
+            if feature_contexts.resolution.is_some() && (target_edge_active || host_edge_active) {
+                let owner_features = if target_edge_active {
+                    feature_contexts.target
+                } else {
+                    feature_contexts.host
+                };
+                let activating_features: Vec<&str> = owner_features
                     .iter()
                     .filter(|feature| {
                         activated_optional_deps(pkg, &[(*feature).clone()])
@@ -766,13 +828,24 @@ fn resolve_dependencies(
         };
 
         match dep.kind {
-            DependencyKind::Build => build_deps.push(dep_info),
-            DependencyKind::Development => dev_deps.push(dep_info),
+            DependencyKind::Build => {
+                if host_matches && target_optional_active {
+                    build_deps.push(dep_info.clone());
+                }
+                if host_matches && host_optional_active {
+                    host_build_deps.push(dep_info);
+                }
+            }
+            DependencyKind::Development => {
+                if target_matches && target_optional_active {
+                    dev_deps.push(dep_info);
+                }
+            }
             _ => {
-                if target_matches {
+                if target_matches && target_optional_active {
                     deps.push(dep_info.clone());
                 }
-                if host_matches {
+                if host_matches && host_optional_active {
                     host_deps.push(dep_info);
                 }
             }
@@ -783,9 +856,10 @@ fn resolve_dependencies(
     deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     host_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     build_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
+    host_build_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     dev_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
 
-    Ok((deps, host_deps, build_deps, dev_deps))
+    Ok((deps, host_deps, build_deps, host_build_deps, dev_deps))
 }
 
 /// Get a source file path relative to the package directory.
@@ -966,6 +1040,276 @@ dependencies = ["a"]
 name = "d"
 version = "0.1.0"
 "#;
+
+    fn platform_split_feature_metadata() -> String {
+        let id = |name: &str| format!("path+file:///test/{name}#{name}@0.1.0");
+        let package =
+            |name: &str, dependencies: Vec<serde_json::Value>, features: serde_json::Value| {
+                serde_json::json!({
+                    "name": name,
+                    "version": "0.1.0",
+                    "id": id(name),
+                    "source": null,
+                    "dependencies": dependencies,
+                    "targets": [{
+                        "kind": ["lib"],
+                        "crate_types": ["lib"],
+                        "name": name,
+                        "src_path": format!("/test/{name}/src/lib.rs"),
+                        "edition": "2021",
+                        "doc": true,
+                        "doctest": true,
+                        "test": true
+                    }],
+                    "features": features,
+                    "manifest_path": format!("/test/{name}/Cargo.toml"),
+                    "edition": "2021"
+                })
+            };
+        let dependency = |name: &str,
+                          kind: Option<&str>,
+                          target: Option<&str>,
+                          optional: bool,
+                          uses_default_features: bool,
+                          features: Vec<&str>| {
+            serde_json::json!({
+                "name": name,
+                "source": null,
+                "req": "*",
+                "kind": kind,
+                "optional": optional,
+                "uses_default_features": uses_default_features,
+                "features": features,
+                "target": target,
+                "rename": null,
+                "registry": null,
+                "path": format!("/test/{name}")
+            })
+        };
+        let node_dep = |name: &str| {
+            serde_json::json!({
+                "name": name,
+                "pkg": id(name),
+                "dep_kinds": [{ "kind": null, "target": null }]
+            })
+        };
+
+        serde_json::json!({
+            "packages": [
+                package(
+                    "root",
+                    vec![
+                        dependency("middle", None, None, false, false, vec!["target-owner"]),
+                        dependency(
+                            "middle",
+                            Some("build"),
+                            None,
+                            false,
+                            false,
+                            vec!["host-owner"]
+                        )
+                    ],
+                    serde_json::json!({})
+                ),
+                package(
+                    "middle",
+                    vec![
+                        dependency(
+                            "shared",
+                            None,
+                            Some("cfg(target_arch = \"wasm32\")"),
+                            false,
+                            false,
+                            vec!["target"]
+                        ),
+                        dependency(
+                            "shared",
+                            None,
+                            Some("cfg(not(target_arch = \"wasm32\"))"),
+                            false,
+                            true,
+                            vec!["host"]
+                        ),
+                        dependency("target-build", Some("build"), None, true, true, vec![]),
+                        dependency("host-build", Some("build"), None, true, true, vec![])
+                    ],
+                    serde_json::json!({
+                        "target-owner": ["dep:target-build"],
+                        "host-owner": ["dep:host-build"]
+                    })
+                ),
+                package(
+                    "shared",
+                    vec![],
+                    serde_json::json!({
+                        "default": ["default-mark"],
+                        "default-mark": [],
+                        "host": [],
+                        "target": []
+                    })
+                ),
+                package("target-build", vec![], serde_json::json!({})),
+                package("host-build", vec![], serde_json::json!({}))
+            ],
+            "workspace_members": [id("root")],
+            "workspace_default_members": [id("root")],
+            "resolve": {
+                "root": null,
+                "nodes": [
+                    {
+                        "id": id("root"),
+                        "dependencies": [id("middle")],
+                        "deps": [{
+                            "name": "middle",
+                            "pkg": id("middle"),
+                            "dep_kinds": [
+                                { "kind": null, "target": null },
+                                { "kind": "build", "target": null }
+                            ]
+                        }],
+                        "features": []
+                    },
+                    {
+                        "id": id("middle"),
+                        "dependencies": [id("shared"), id("target-build"), id("host-build")],
+                        "deps": [
+                            node_dep("shared"),
+                            {
+                                "name": "target-build",
+                                "pkg": id("target-build"),
+                                "dep_kinds": [{ "kind": "build", "target": null }]
+                            },
+                            {
+                                "name": "host-build",
+                                "pkg": id("host-build"),
+                                "dep_kinds": [{ "kind": "build", "target": null }]
+                            }
+                        ],
+                        "features": []
+                    },
+                    {
+                        "id": id("shared"),
+                        "dependencies": [],
+                        "deps": [],
+                        "features": ["default", "default-mark", "host", "target"]
+                    },
+                    {
+                        "id": id("target-build"),
+                        "dependencies": [],
+                        "deps": [],
+                        "features": []
+                    },
+                    {
+                        "id": id("host-build"),
+                        "dependencies": [],
+                        "deps": [],
+                        "features": []
+                    }
+                ]
+            },
+            "target_directory": "/test/target",
+            "build_directory": "/test/target",
+            "version": 1,
+            "workspace_root": "/test",
+            "metadata": null
+        })
+        .to_string()
+    }
+
+    const PLATFORM_SPLIT_CARGO_LOCK: &str = r#"
+version = 4
+[[package]]
+name = "root"
+version = "0.1.0"
+dependencies = ["middle"]
+[[package]]
+name = "middle"
+version = "0.1.0"
+dependencies = ["shared", "target-build", "host-build"]
+[[package]]
+name = "shared"
+version = "0.1.0"
+[[package]]
+name = "target-build"
+version = "0.1.0"
+[[package]]
+name = "host-build"
+version = "0.1.0"
+"#;
+
+    #[test]
+    fn target_features_ignore_host_only_normal_dependency() {
+        let result = resolve_workspace(
+            &platform_split_feature_metadata(),
+            PLATFORM_SPLIT_CARGO_LOCK,
+            &wasm32_unknown_unknown(),
+            &linux_x86_64(),
+            Some(&["root".to_string()]),
+            &[],
+            false,
+        )
+        .expect("platform-split feature resolution failed");
+
+        assert_eq!(
+            result.crates["shared"].resolved_default_features,
+            ["target"]
+        );
+        assert_eq!(
+            result.crates["shared"].host_resolved_features,
+            ["default", "default-mark", "host"]
+        );
+        assert_eq!(
+            result.crates["root"]
+                .dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["middle"]
+        );
+        assert_eq!(
+            result.crates["middle"]
+                .build_dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["target-build"]
+        );
+        assert_eq!(
+            result.crates["middle"]
+                .host_build_dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["host-build"]
+        );
+        assert_eq!(
+            result.crates["root"]
+                .build_dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["middle"]
+        );
+    }
+
+    #[test]
+    fn legacy_metadata_features_populate_both_contexts() {
+        let result = resolve_workspace(
+            &platform_split_feature_metadata(),
+            PLATFORM_SPLIT_CARGO_LOCK,
+            &wasm32_unknown_unknown(),
+            &linux_x86_64(),
+            None,
+            &[],
+            false,
+        )
+        .expect("legacy feature resolution failed");
+
+        assert_eq!(
+            result.crates["shared"].resolved_default_features,
+            result.crates["shared"].host_resolved_features
+        );
+    }
 
     #[test]
     fn selected_metadata_root_excludes_sibling_features() {
@@ -1299,7 +1643,7 @@ version = "0.1.0"
         dependency_packages: &[&Package],
         target: &TargetDescription,
         host_target: &TargetDescription,
-    ) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
+    ) -> ResolvedDependencies {
         let short_ids: HashMap<&PackageId, String> = dependency_packages
             .iter()
             .map(|dependency| (&dependency.id, dependency.name.to_string()))
@@ -1319,8 +1663,11 @@ version = "0.1.0"
                 target,
                 host: host_target,
             },
-            &[],
-            None,
+            ResolvedFeatureContexts {
+                target: &[],
+                host: &[],
+                resolution: None,
+            },
         )
         .expect("test dependency resolution failed")
     }
@@ -1343,7 +1690,7 @@ version = "0.1.0"
         let node = make_node(&pkg, &[&unix_dep, &wasm_dep]);
         let linux = linux_x86_64();
 
-        let (dependencies, host_dependencies, _, _) =
+        let (dependencies, host_dependencies, _, _, _) =
             resolve_test_dependencies(&pkg, &node, &[&unix_dep, &wasm_dep], &linux, &linux);
 
         assert_eq!(dependency_names(&dependencies), ["unix-dep"]);
@@ -1360,7 +1707,7 @@ version = "0.1.0"
             Some("cfg(target_arch = \"wasm32\")".parse().expect("valid cfg"));
         let node = make_node(&pkg, &[&unix_dep, &wasm_dep]);
 
-        let (dependencies, host_dependencies, _, _) = resolve_test_dependencies(
+        let (dependencies, host_dependencies, _, _, _) = resolve_test_dependencies(
             &pkg,
             &node,
             &[&unix_dep, &wasm_dep],
@@ -1388,7 +1735,7 @@ version = "0.1.0"
             Some("cfg(target_arch = \"wasm32\")".parse().expect("valid cfg"));
         let node = make_node(&pkg, &[&unix_build, &wasm_build]);
 
-        let (_, _, build_dependencies, _) = resolve_test_dependencies(
+        let (_, _, build_dependencies, _, _) = resolve_test_dependencies(
             &pkg,
             &node,
             &[&unix_build, &wasm_build],

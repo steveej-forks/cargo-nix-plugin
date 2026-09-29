@@ -119,15 +119,20 @@ pub fn resolve_from_lockfile(
 
             workspace_members.insert(member.name.clone(), sid.clone());
 
-            let (dependencies, host_dependencies, build_dependencies, dev_dependencies) =
-                resolve_member_deps(
-                    member,
-                    &pkg.dependencies,
-                    &lock_packages,
-                    &short_id,
-                    target,
-                    host_target,
-                );
+            let (
+                dependencies,
+                host_dependencies,
+                build_dependencies,
+                host_build_dependencies,
+                dev_dependencies,
+            ) = resolve_member_deps(
+                member,
+                &pkg.dependencies,
+                &lock_packages,
+                &short_id,
+                target,
+                host_target,
+            );
 
             crates.insert(
                 sid,
@@ -142,9 +147,11 @@ pub fn resolve_from_lockfile(
                     dependencies,
                     host_dependencies,
                     build_dependencies,
+                    host_build_dependencies,
                     dev_dependencies,
                     features: member.features.clone(),
                     resolved_default_features: Vec::new(), // filled in below
+                    host_resolved_features: Vec::new(),    // filled in below
                     proc_macro: member.proc_macro,
                     build: member.build_script.clone(),
                     lib_path: member.lib_path.clone(),
@@ -186,115 +193,144 @@ pub fn resolve_from_lockfile(
             // fields at build time, but procMacro is needed at eval time for
             // lib/default.nix's cross-compile routing.
             let mut manifest_member: Option<WorkspaceMember> = None;
-            let (dependencies, host_dependencies, build_dependencies, features_btree) =
-                if let Some(ref version) = index_version {
-                    let (deps, host_deps, build_deps) = resolve_index_deps(
-                        version,
-                        &lock_packages,
-                        &short_id,
-                        &pkg.dependencies,
-                        target,
-                        host_target,
-                    );
-                    let features = registry::features_for_version(version);
-                    (deps, host_deps, build_deps, features.into_iter().collect())
-                } else if let Some(SourceInfo::Git { url, rev, .. }) = &source_info {
-                    // Git dependency — read its Cargo.toml from the
-                    // pre-fetched checkout the Nix wrapper handed us.
-                    let key = format!("{url}#{rev}");
-                    let checkout_path = git_sources.get(&key).ok_or_else(|| {
-                        format!(
-                            "git source for {} {} not provided: expected gitSources.\"{key}\" \
+            let (
+                dependencies,
+                host_dependencies,
+                build_dependencies,
+                host_build_dependencies,
+                features_btree,
+            ) = if let Some(ref version) = index_version {
+                let (deps, host_deps, build_deps, host_build_deps) = resolve_index_deps(
+                    version,
+                    &lock_packages,
+                    &short_id,
+                    &pkg.dependencies,
+                    target,
+                    host_target,
+                );
+                let features = registry::features_for_version(version);
+                (
+                    deps,
+                    host_deps,
+                    build_deps,
+                    host_build_deps,
+                    features.into_iter().collect(),
+                )
+            } else if let Some(SourceInfo::Git { url, rev, .. }) = &source_info {
+                // Git dependency — read its Cargo.toml from the
+                // pre-fetched checkout the Nix wrapper handed us.
+                let key = format!("{url}#{rev}");
+                let checkout_path = git_sources.get(&key).ok_or_else(|| {
+                    format!(
+                        "git source for {} {} not provided: expected gitSources.\"{key}\" \
                              to point at a checkout (lib/default.nix should derive this \
                              automatically from Cargo.lock)",
-                            pkg.name, pkg.version,
-                        )
-                    })?;
-                    let checkout = match git_checkouts.entry(checkout_path.clone()) {
-                        Entry::Occupied(e) => e.into_mut(),
-                        Entry::Vacant(e) => e.insert(GitCheckout::scan(checkout_path)?),
-                    };
-                    let member = checkout.find(&pkg.name).ok_or_else(|| {
-                        format!(
-                            "package {} not found in git checkout {} ({key})",
-                            pkg.name,
-                            checkout_path.display()
-                        )
-                    })?;
-                    let (deps, host_deps, build_deps, _) = resolve_member_deps(
-                        member,
-                        &pkg.dependencies,
-                        &lock_packages,
-                        &short_id,
-                        target,
-                        host_target,
-                    );
-                    // Re-derive source_info with the sub-path now that we
-                    // know which sub-directory holds this crate.
-                    let sub_path = member
-                        .manifest_dir
-                        .strip_prefix(&*checkout_path.to_string_lossy())
-                        .map(|s| s.trim_start_matches('/'))
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
-                    source_info = Some(SourceInfo::Git {
-                        url: url.clone(),
-                        rev: rev.clone(),
-                        sub_path,
-                    });
-                    manifest_member = Some(member.clone());
-                    (deps, host_deps, build_deps, member.features.clone())
-                } else if pkg.source.is_none() {
-                    // Local path dependency that is NOT a [workspace] member.
-                    // `parse_workspace` discovered it by following `path = "..."`
-                    // edges; the lockfile records no path for it.
-                    let member = workspace.path_deps.get(&pkg.name).ok_or_else(|| {
-                        format!(
-                            "package {} {} has no `source` in Cargo.lock and is not a \
+                        pkg.name, pkg.version,
+                    )
+                })?;
+                let checkout = match git_checkouts.entry(checkout_path.clone()) {
+                    Entry::Occupied(e) => e.into_mut(),
+                    Entry::Vacant(e) => e.insert(GitCheckout::scan(checkout_path)?),
+                };
+                let member = checkout.find(&pkg.name).ok_or_else(|| {
+                    format!(
+                        "package {} not found in git checkout {} ({key})",
+                        pkg.name,
+                        checkout_path.display()
+                    )
+                })?;
+                let (deps, host_deps, build_deps, host_build_deps, _) = resolve_member_deps(
+                    member,
+                    &pkg.dependencies,
+                    &lock_packages,
+                    &short_id,
+                    target,
+                    host_target,
+                );
+                // Re-derive source_info with the sub-path now that we
+                // know which sub-directory holds this crate.
+                let sub_path = member
+                    .manifest_dir
+                    .strip_prefix(&*checkout_path.to_string_lossy())
+                    .map(|s| s.trim_start_matches('/'))
+                    .filter(|s| !s.is_empty())
+                    .map(String::from);
+                source_info = Some(SourceInfo::Git {
+                    url: url.clone(),
+                    rev: rev.clone(),
+                    sub_path,
+                });
+                manifest_member = Some(member.clone());
+                (
+                    deps,
+                    host_deps,
+                    build_deps,
+                    host_build_deps,
+                    member.features.clone(),
+                )
+            } else if pkg.source.is_none() {
+                // Local path dependency that is NOT a [workspace] member.
+                // `parse_workspace` discovered it by following `path = "..."`
+                // edges; the lockfile records no path for it.
+                let member = workspace.path_deps.get(&pkg.name).ok_or_else(|| {
+                    format!(
+                        "package {} {} has no `source` in Cargo.lock and is not a \
                              workspace member. It is likely a `path = \"...\"` dependency \
                              but no referring manifest under {} declares it. If it lives \
                              outside the workspace src, it cannot be built (the Nix \
                              derivation only sees `src`).",
-                            pkg.name,
-                            pkg.version,
-                            workspace_root.display(),
-                        )
-                    })?;
-                    // Reject paths escaping the workspace src: the drv gets
-                    // `src = <workspace>`, so ../sibling builds the wrong
-                    // directory. Unless the caller opted in via
-                    // `allowExternalPathDeps` and supplies src itself (a
-                    // `buildRustCrateForPkgs` interceptor by crateName).
-                    let dir = std::fs::canonicalize(&member.manifest_dir)
-                        .unwrap_or_else(|_| PathBuf::from(&member.manifest_dir));
-                    if !allow_external_path_deps && !dir.starts_with(&canonical_ws_root) {
-                        return Err(format!(
-                            "path dependency {} at {} is outside the workspace root {}. \
+                        pkg.name,
+                        pkg.version,
+                        workspace_root.display(),
+                    )
+                })?;
+                // Reject paths escaping the workspace src: the drv gets
+                // `src = <workspace>`, so ../sibling builds the wrong
+                // directory. Unless the caller opted in via
+                // `allowExternalPathDeps` and supplies src itself (a
+                // `buildRustCrateForPkgs` interceptor by crateName).
+                let dir = std::fs::canonicalize(&member.manifest_dir)
+                    .unwrap_or_else(|_| PathBuf::from(&member.manifest_dir));
+                if !allow_external_path_deps && !dir.starts_with(&canonical_ws_root) {
+                    return Err(format!(
+                        "path dependency {} at {} is outside the workspace root {}. \
                              cargo-nix-plugin builds local crates from `src`; a path dep \
                              that points outside it has no source in the build sandbox. \
                              Either add it to [workspace].members and move it under the \
                              workspace, or vendor it.",
-                            pkg.name,
-                            dir.display(),
-                            canonical_ws_root.display(),
-                        ));
-                    }
-                    let (deps, host_deps, build_deps, _) = resolve_member_deps(
-                        member,
-                        &pkg.dependencies,
-                        &lock_packages,
-                        &short_id,
-                        target,
-                        host_target,
-                    );
-                    source_info = Some(SourceInfo::Local {
-                        path: member.manifest_dir.clone(),
-                    });
-                    manifest_member = Some(member.clone());
-                    (deps, host_deps, build_deps, member.features.clone())
-                } else {
-                    (Vec::new(), Vec::new(), Vec::new(), BTreeMap::new())
-                };
+                        pkg.name,
+                        dir.display(),
+                        canonical_ws_root.display(),
+                    ));
+                }
+                let (deps, host_deps, build_deps, host_build_deps, _) = resolve_member_deps(
+                    member,
+                    &pkg.dependencies,
+                    &lock_packages,
+                    &short_id,
+                    target,
+                    host_target,
+                );
+                source_info = Some(SourceInfo::Local {
+                    path: member.manifest_dir.clone(),
+                });
+                manifest_member = Some(member.clone());
+                (
+                    deps,
+                    host_deps,
+                    build_deps,
+                    host_build_deps,
+                    member.features.clone(),
+                )
+            } else {
+                (
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    Vec::new(),
+                    BTreeMap::new(),
+                )
+            };
 
             // For git and path deps we parsed the manifest ourselves — don't
             // leave edition/proc_macro/lib_path for build-time auto-detect.
@@ -312,9 +348,11 @@ pub fn resolve_from_lockfile(
                     dependencies,
                     host_dependencies,
                     build_dependencies,
+                    host_build_dependencies,
                     dev_dependencies: Vec::new(), // Not needed for external crates
                     features: features_btree,
                     resolved_default_features: Vec::new(), // filled in below
+                    host_resolved_features: Vec::new(),    // filled in below
                     proc_macro: path_member.map(|m| m.proc_macro).unwrap_or(false),
                     build: path_member.and_then(|m| m.build_script.clone()),
                     lib_path: path_member.and_then(|m| m.lib_path.clone()),
@@ -352,15 +390,40 @@ pub fn resolve_from_lockfile(
             .filter(|d| d.optional)
             .map(|d| d.local_name().to_string())
             .collect();
-        let all_deps: Vec<DepFeatureInfo> = deps_iter
-            .map(|d| DepFeatureInfo {
-                name: d.local_name().to_string(),
-                package_id: d.package_id.clone(),
-                uses_default_features: d.uses_default_features,
-                features: d.features.clone(),
-                optional: d.optional,
-            })
-            .collect();
+        let feature_dep = |d: &DepInfo, matches_target, matches_host, is_build| DepFeatureInfo {
+            name: d.local_name().to_string(),
+            package_id: d.package_id.clone(),
+            uses_default_features: d.uses_default_features,
+            features: d.features.clone(),
+            optional: d.optional,
+            matches_target,
+            matches_host,
+            is_build,
+            dep_is_proc_macro: crates
+                .get(&d.package_id)
+                .is_some_and(|dependency| dependency.proc_macro),
+        };
+        let mut all_deps = Vec::new();
+        all_deps.extend(
+            info.dependencies
+                .iter()
+                .map(|dependency| feature_dep(dependency, true, false, false)),
+        );
+        all_deps.extend(
+            info.host_dependencies
+                .iter()
+                .map(|dependency| feature_dep(dependency, false, true, false)),
+        );
+        all_deps.extend(
+            info.build_dependencies
+                .iter()
+                .map(|dependency| feature_dep(dependency, false, true, true)),
+        );
+        all_deps.extend(
+            info.dev_dependencies
+                .iter()
+                .map(|dependency| feature_dep(dependency, true, false, false)),
+        );
 
         feature_packages.insert(
             pkg_id.clone(),
@@ -368,6 +431,7 @@ pub fn resolve_from_lockfile(
                 features: info.features.clone(),
                 dependencies: all_deps,
                 optional_deps,
+                proc_macro: info.proc_macro,
             },
         );
     }
@@ -382,32 +446,37 @@ pub fn resolve_from_lockfile(
 
     let resolution = feature_resolve::resolve_features(&feature_packages, &root_packages);
 
-    // Apply resolved features back to crates
-    for (pkg_id, features) in &resolution.features {
-        if let Some(info) = crates.get_mut(pkg_id) {
-            info.resolved_default_features = features.iter().cloned().collect();
-        }
-    }
-
-    // Drop inactive optional deps — the lockfile lists all of them for
-    // version pinning, but buildRustCrate expects only active edges.
-    //
-    // KNOWN LIMITATION: resolver=2 splits feature sets by host/target
-    // (FeaturesFor); we unify them (same as `cargo metadata`'s `.resolve`).
-    // Conservative superset, so builds succeed; cost is occasional feature
-    // over-enabling on build-dep instances. buildRustCrate can't express
-    // duplicated nodes today.
     for (pkg_id, info) in crates.iter_mut() {
-        let keep = |dep: &DepInfo| {
+        info.resolved_default_features = resolution
+            .features_for(pkg_id, feature_resolve::FeatureContext::Target)
+            .map(|features| features.iter().cloned().collect())
+            .unwrap_or_default();
+        info.host_resolved_features = resolution
+            .features_for(pkg_id, feature_resolve::FeatureContext::Host)
+            .map(|features| features.iter().cloned().collect())
+            .unwrap_or_default();
+
+        let keep_target = |dep: &DepInfo| {
             !dep.optional
-                || resolution
-                    .active_optional_deps
-                    .contains(&(pkg_id.clone(), dep.local_name().to_string()))
+                || resolution.optional_dependency_is_active(
+                    pkg_id,
+                    dep.local_name(),
+                    feature_resolve::FeatureContext::Target,
+                )
         };
-        info.dependencies.retain(&keep);
-        info.host_dependencies.retain(&keep);
-        info.build_dependencies.retain(&keep);
-        info.dev_dependencies.retain(&keep);
+        let keep_host = |dep: &DepInfo| {
+            !dep.optional
+                || resolution.optional_dependency_is_active(
+                    pkg_id,
+                    dep.local_name(),
+                    feature_resolve::FeatureContext::Host,
+                )
+        };
+        info.dependencies.retain(&keep_target);
+        info.build_dependencies.retain(&keep_target);
+        info.dev_dependencies.retain(&keep_target);
+        info.host_dependencies.retain(&keep_host);
+        info.host_build_dependencies.retain(&keep_host);
     }
 
     // Determine root
@@ -462,6 +531,14 @@ fn parse_lock_packages(cargo_lock: &str) -> Result<Vec<LockPackage>, String> {
 
 /// Resolve dependencies for a workspace member (or git-sourced crate whose
 /// manifest we parsed ourselves) using the lockfile.
+type ResolvedDependencies = (
+    Vec<DepInfo>,
+    Vec<DepInfo>,
+    Vec<DepInfo>,
+    Vec<DepInfo>,
+    Vec<DepInfo>,
+);
+
 fn resolve_member_deps(
     member: &WorkspaceMember,
     lock_dep_refs: &[String],
@@ -469,7 +546,7 @@ fn resolve_member_deps(
     short_id: &ShortId,
     target: &TargetDescription,
     host_target: &TargetDescription,
-) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
+) -> ResolvedDependencies {
     let resolve_dep_list = |manifest_deps: &[ManifestDep],
                             platform_target: &TargetDescription|
      -> Vec<DepInfo> {
@@ -521,9 +598,10 @@ fn resolve_member_deps(
     let deps = resolve_dep_list(&member.dependencies, target);
     let host_deps = resolve_dep_list(&member.dependencies, host_target);
     let build_deps = resolve_dep_list(&member.build_dependencies, host_target);
+    let host_build_deps = build_deps.clone();
     let dev_deps = resolve_dep_list(&member.dev_dependencies, target);
 
-    (deps, host_deps, build_deps, dev_deps)
+    (deps, host_deps, build_deps, host_build_deps, dev_deps)
 }
 
 /// Resolve dependencies for an external crate using the registry index.
@@ -534,7 +612,7 @@ fn resolve_index_deps(
     lock_dep_refs: &[String],
     target: &TargetDescription,
     host_target: &TargetDescription,
-) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
+) -> (Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>, Vec<DepInfo>) {
     let mut deps = Vec::new();
     let mut host_deps = Vec::new();
     let mut build_deps = Vec::new();
@@ -619,8 +697,9 @@ fn resolve_index_deps(
     deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     host_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
     build_deps.sort_by(|a, b| a.package_id.cmp(&b.package_id));
+    let host_build_deps = build_deps.clone();
 
-    (deps, host_deps, build_deps)
+    (deps, host_deps, build_deps, host_build_deps)
 }
 
 /// Find a package in the lockfile by name AND semver requirement.
@@ -851,7 +930,7 @@ dependencies = [
             extra_cfgs: vec![],
         };
 
-        let (dependencies, host_dependencies, build_dependencies, _) = resolve_member_deps(
+        let (dependencies, host_dependencies, build_dependencies, _, _) = resolve_member_deps(
             &member,
             &lock_dep_refs,
             &lock_packages,
@@ -1493,6 +1572,47 @@ version = "0.1.0"
         // bare "shared" reaches both; scoped "b/only-b" reaches b only.
         assert_eq!(a, vec!["shared"], "a got: {a:?}");
         assert_eq!(b, vec!["only-b", "shared"], "b got: {b:?}");
+    }
+
+    #[test]
+    fn lockfile_resolution_separates_coincident_target_and_host_contexts() {
+        let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/context-workspace");
+        let cargo_lock = std::fs::read_to_string(ws.join("Cargo.lock")).unwrap();
+
+        let result = resolve_from_lockfile(
+            &ws,
+            &cargo_lock,
+            &ws,
+            "sparse+https://index.crates.io/",
+            &linux_target(),
+            &linux_target(),
+            Some(&["root".into()]),
+            &[],
+            true,
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
+
+        let middle = &result.crates["middle"];
+        assert_eq!(middle.resolved_default_features, ["target-mode"]);
+        assert_eq!(middle.host_resolved_features, ["host-mode"]);
+        assert_eq!(
+            middle
+                .build_dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["target-build"]
+        );
+        assert_eq!(
+            middle
+                .host_build_dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["host-build"]
+        );
     }
 
     #[test]

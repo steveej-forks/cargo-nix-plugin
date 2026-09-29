@@ -1,0 +1,3 @@
+[workspace]
+members = ["root", "middle", "target-build", "host-build"]
+resolver = "2"
