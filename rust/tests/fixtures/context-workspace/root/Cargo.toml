@@ -1,0 +1,9 @@
+[package]
+name = "root"
+version = "0.1.0"
+
+[dependencies]
+middle = { path = "../middle", default-features = false, features = ["target-mode"] }
+
+[build-dependencies]
+middle = { path = "../middle", default-features = false, features = ["host-mode"] }

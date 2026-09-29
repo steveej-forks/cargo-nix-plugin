@@ -30,6 +30,50 @@ pkgs.runCommand "cargo-nix-plugin-api-skew-test"
       --expr "$matching_expr" > matching.out
     grep -Fx true matching.out
 
+    context_expr='let
+      pkgs = import ${pkgs.path} {};
+      capture = args: args // {
+        override = more: capture (args // more);
+        overrideAttrs = update: capture (args // update args);
+      };
+      cargoNix = import ${pluginSrc}/lib {
+        inherit pkgs;
+        src = ${pluginSrc}/rust/tests/fixtures/context-workspace;
+        rootPackages = [ "root" ];
+        noDefaultFeatures = true;
+        buildRustCrateForPkgs = _cratePkgs: _base: { isHost ? false }: args:
+          capture (args // { inherit isHost; });
+      };
+      root = cargoNix.workspaceMembers.root.build;
+      targetMiddle = builtins.head root.dependencies;
+      hostMiddle = builtins.head root.buildDependencies;
+      targetBuild = builtins.head targetMiddle.buildDependencies;
+      hostBuild = builtins.head hostMiddle.buildDependencies;
+    in
+      targetMiddle.crateName == "middle"
+      && targetMiddle.isHost == false
+      && targetMiddle.features == [ "target-mode" ]
+      && targetBuild.crateName == "target-build"
+      && hostMiddle.crateName == "middle"
+      && hostMiddle.isHost == true
+      && hostMiddle.features == [ "host-mode" ]
+      && hostBuild.crateName == "host-build"'
+    nix-instantiate --eval --strict --read-write-mode \
+      --option plugin-files "${plugin}/lib/nix/plugins" \
+      --expr "$context_expr" > context.out
+    grep -Fx true context.out
+
+    grep -F 'crateInfo.hostBuildDependencies else crateInfo.buildDependencies' \
+      ${pluginSrc}/lib/default.nix
+    grep -F 'crateInfo.hostResolvedFeatures else crateInfo.resolvedDefaultFeatures' \
+      ${pluginSrc}/lib/default.nix
+    if grep -E 'host(BuildDependencies|ResolvedFeatures)[[:space:]]+or' \
+      ${pluginSrc}/lib/default.nix
+    then
+      echo "host context fields must remain required" >&2
+      exit 1
+    fi
+
     cp -R ${pluginSrc} mismatched-source
     chmod -R u+w mismatched-source
     substituteInPlace mismatched-source/lib/default.nix \

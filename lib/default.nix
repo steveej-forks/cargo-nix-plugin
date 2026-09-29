@@ -571,18 +571,17 @@ let
       # only folds them into --extern when buildTests=true so `.build`
       # stays byte-identical to a no-dev-deps build.
       normalDeps = if isHost then crateInfo.hostDependencies else crateInfo.dependencies;
+      buildDeps = if isHost then crateInfo.hostBuildDependencies else crateInfo.buildDependencies;
       devDeps = crateInfo.devDependencies or [ ];
       dependencies = map depDrv normalDeps;
       # Only the with-bins root ever has buildTests flipped on; lib-only
       # is the dep-edge variant where tests are never built, so don't
       # drag dev-dep drvs into its closure even lazily.
       devDependencies = if libOnly then [ ] else map depDrv devDeps;
-      buildDependencies = map buildDepDrv (crateInfo.buildDependencies or [ ]);
+      buildDependencies = map buildDepDrv buildDeps;
 
       # Renames: { crate_name = [{ version = "x.y.z"; rename = "alias"; }]; }
-      renamedDeps = lib.filter (d: d ? rename && d.rename != null) (
-        normalDeps ++ devDeps ++ (crateInfo.buildDependencies or [ ])
-      );
+      renamedDeps = lib.filter (d: d ? rename && d.rename != null) (normalDeps ++ devDeps ++ buildDeps);
       crateRenames =
         let
           grouped = lib.groupBy (dep: dep.name) renamedDeps;
@@ -607,7 +606,7 @@ let
           buildDependencies
           crateRenames
           ;
-        features = crateInfo.resolvedDefaultFeatures or [ ];
+        features = if isHost then crateInfo.hostResolvedFeatures else crateInfo.resolvedDefaultFeatures;
         procMacro = (crateInfo.procMacro or false) || lib.elem crateInfo.crateName procMacroCrates;
       }
       # Only ever pass crateBin to *suppress* bins on the lib-only variant.
