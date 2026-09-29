@@ -21,7 +21,7 @@ pub extern "C" fn cargo_nix_api_level() -> u32 {
 /// Two modes:
 /// 1. Explicit: `metadata` + `cargoLock` provided (pre-generated cargo metadata JSON)
 /// 2. Lockfile: `manifestPath` provided (parses Cargo.lock + registry index, no cargo subprocess)
-#[derive(serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PluginInput {
     /// Explicit cargo metadata JSON (mode 1)
@@ -31,6 +31,10 @@ struct PluginInput {
     /// Path to Cargo.toml (mode 2 — lockfile resolve)
     manifest_path: Option<String>,
     target: TargetDescription,
+    host_target: TargetDescription,
+    /// Workspace members to seed as feature-resolution roots.
+    #[serde(default)]
+    root_packages: Option<Vec<String>>,
     /// Features to enable on the root package.
     #[serde(default)]
     root_features: Vec<String>,
@@ -73,7 +77,15 @@ fn validate_and_resolve(input: &PluginInput) -> Result<crate::resolve::Workspace
                 .cargo_lock
                 .as_deref()
                 .ok_or("'cargoLock' is required when 'metadata' is provided.")?;
-            resolve_workspace(metadata, cargo_lock, &input.target)
+            resolve_workspace(
+                metadata,
+                cargo_lock,
+                &input.target,
+                &input.host_target,
+                input.root_packages.as_deref(),
+                &input.root_features,
+                input.no_default_features,
+            )
         }
         // Mode 2: lockfile resolve from Cargo.lock + registry index
         (None, Some(manifest_path)) => {
@@ -104,6 +116,8 @@ fn validate_and_resolve(input: &PluginInput) -> Result<crate::resolve::Workspace
                 &cargo_home,
                 &crates_io_index,
                 &input.target,
+                &input.host_target,
+                input.root_packages.as_deref(),
                 &input.root_features,
                 input.no_default_features,
                 &input.git_sources,
@@ -181,7 +195,23 @@ mod tests {
 
     #[test]
     fn ffi_api_level_matches_constant() {
+        assert_eq!(API_LEVEL, 5);
         assert_eq!(cargo_nix_api_level(), API_LEVEL);
+    }
+
+    #[test]
+    fn plugin_input_requires_host_target() {
+        let err = serde_json::from_value::<PluginInput>(serde_json::json!({
+            "metadata": "{}",
+            "cargoLock": "",
+            "target": linux_x86_64(),
+        }))
+        .expect_err("hostTarget must be required at API level 5");
+
+        assert!(
+            err.to_string().contains("hostTarget"),
+            "missing-field error must name hostTarget: {err}"
+        );
     }
 
     fn linux_x86_64() -> TargetDescription {
@@ -215,6 +245,8 @@ mod tests {
             cargo_lock: None,
             manifest_path: Some(manifest_path.to_string()),
             target: linux_x86_64(),
+            host_target: linux_x86_64(),
+            root_packages: None,
             root_features: vec![],
             no_default_features: false,
             cargo_home: None,
