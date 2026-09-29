@@ -14,6 +14,7 @@ pub struct PackageFeatureInfo {
     pub dependencies: Vec<DepFeatureInfo>,
     /// Names of optional dependencies
     pub optional_deps: BTreeSet<String>,
+    pub proc_macro: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -29,14 +30,54 @@ pub struct DepFeatureInfo {
     /// `[dev-dependencies]`. Feature *rules* (`dep:foo`, `foo/feat`) still
     /// key on the name-set.
     pub optional: bool,
+    pub matches_target: bool,
+    pub matches_host: bool,
+    pub is_build: bool,
+    pub dep_is_proc_macro: bool,
 }
 
 /// Result of feature resolution: resolved features and active optional deps.
 pub struct FeatureResolution {
-    /// package_id -> set of resolved features
+    /// Target package_id -> set of resolved features
     pub features: HashMap<String, BTreeSet<String>>,
-    /// (package_id, local_dep_name) pairs for activated optional deps
+    /// Host package_id -> set of resolved features
+    pub host_features: HashMap<String, BTreeSet<String>>,
+    /// Target (package_id, local_dep_name) pairs for activated optional deps
     pub active_optional_deps: HashSet<(String, String)>,
+    /// Host (package_id, local_dep_name) pairs for activated optional deps
+    pub host_active_optional_deps: HashSet<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FeatureContext {
+    Target,
+    Host,
+}
+
+impl FeatureResolution {
+    pub fn features_for(
+        &self,
+        package_id: &str,
+        context: FeatureContext,
+    ) -> Option<&BTreeSet<String>> {
+        match context {
+            FeatureContext::Target => self.features.get(package_id),
+            FeatureContext::Host => self.host_features.get(package_id),
+        }
+    }
+
+    pub fn optional_dependency_is_active(
+        &self,
+        package_id: &str,
+        dependency: &str,
+        context: FeatureContext,
+    ) -> bool {
+        let key = (package_id.to_string(), dependency.to_string());
+        match context {
+            FeatureContext::Target => self.active_optional_deps.contains(&key),
+            FeatureContext::Host => self.host_active_optional_deps.contains(&key),
+        }
+    }
 }
 
 pub fn seed_root_packages(
@@ -147,15 +188,25 @@ pub fn resolve_features(
     packages: &HashMap<String, PackageFeatureInfo>,
     root_packages: &[(String, Vec<String>)],
 ) -> FeatureResolution {
-    let mut resolved: HashMap<String, BTreeSet<String>> = HashMap::new();
-    // (package_id, local_dep_name). Distinct from `resolved`: `dep:foo`
-    // activates the dep without creating a feature named "foo".
-    let mut active_optional: HashSet<(String, String)> = HashSet::new();
+    let mut resolved: HashMap<(String, FeatureContext), BTreeSet<String>> = HashMap::new();
+    let mut active_optional: HashSet<(String, FeatureContext, String)> = HashSet::new();
 
-    // Queue of (package_id, features_to_add), seeded with roots.
-    let mut queue: Vec<(String, Vec<String>)> = root_packages.to_vec();
+    let mut queue: Vec<(String, FeatureContext, Vec<String>)> = root_packages
+        .iter()
+        .map(|(package_id, features)| {
+            let context = if packages
+                .get(package_id)
+                .is_some_and(|package| package.proc_macro)
+            {
+                FeatureContext::Host
+            } else {
+                FeatureContext::Target
+            };
+            (package_id.clone(), context, features.clone())
+        })
+        .collect();
 
-    while let Some((pkg_id, new_features)) = queue.pop() {
+    while let Some((pkg_id, context, new_features)) = queue.pop() {
         let Some(pkg) = packages.get(&pkg_id) else {
             continue;
         };
@@ -168,14 +219,15 @@ pub fn resolve_features(
         // from `added_new`: a crate that resolves to zero features (e.g.
         // seeded with ["default"] but has none) still needs its deps
         // propagated once.
-        let first_visit = !resolved.contains_key(&pkg_id);
-        let entry = resolved.entry(pkg_id.clone()).or_default();
+        let package_context = (pkg_id.clone(), context);
+        let first_visit = !resolved.contains_key(&package_context);
+        let entry = resolved.entry(package_context.clone()).or_default();
         let mut added_new = false;
         for feat in &expanded {
             added_new |= entry.insert(feat.clone());
         }
         for dep in &activated_deps {
-            added_new |= active_optional.insert((pkg_id.clone(), dep.clone()));
+            added_new |= active_optional.insert((pkg_id.clone(), context, dep.clone()));
         }
 
         if !added_new && !first_visit {
@@ -183,11 +235,21 @@ pub fn resolve_features(
         }
 
         // Propagate to dependencies.
-        let current_features = &resolved[&pkg_id];
+        let current_features = &resolved[&package_context];
         for dep in &pkg.dependencies {
+            let eligible = match (context, dep.is_build) {
+                (FeatureContext::Host, _) | (FeatureContext::Target, true) => dep.matches_host,
+                (FeatureContext::Target, false) => dep.matches_target,
+            };
+            if !eligible {
+                continue;
+            }
+
             // Per-edge gate (cargo `activate_pkg`): a non-optional edge with
             // the same name as an inactive optional one still propagates.
-            if dep.optional && !active_optional.contains(&(pkg_id.clone(), dep.name.clone())) {
+            if dep.optional
+                && !active_optional.contains(&(pkg_id.clone(), context, dep.name.clone()))
+            {
                 continue;
             }
 
@@ -213,13 +275,39 @@ pub fn resolve_features(
                 }
             }
 
-            queue.push((dep.package_id.clone(), dep_features));
+            let dependency_context =
+                if context == FeatureContext::Target && (dep.is_build || dep.dep_is_proc_macro) {
+                    FeatureContext::Host
+                } else {
+                    context
+                };
+            queue.push((dep.package_id.clone(), dependency_context, dep_features));
         }
     }
 
+    let mut target_features = HashMap::new();
+    let mut host_features = HashMap::new();
+    for ((package_id, context), features) in resolved {
+        match context {
+            FeatureContext::Target => target_features.insert(package_id, features),
+            FeatureContext::Host => host_features.insert(package_id, features),
+        };
+    }
+
+    let mut target_optional = HashSet::new();
+    let mut host_optional = HashSet::new();
+    for (package_id, context, dependency) in active_optional {
+        match context {
+            FeatureContext::Target => target_optional.insert((package_id, dependency)),
+            FeatureContext::Host => host_optional.insert((package_id, dependency)),
+        };
+    }
+
     FeatureResolution {
-        features: resolved,
-        active_optional_deps: active_optional,
+        features: target_features,
+        host_features,
+        active_optional_deps: target_optional,
+        host_active_optional_deps: host_optional,
     }
 }
 
@@ -325,10 +413,57 @@ mod tests {
                     uses_default_features: *default_feats,
                     features: feats.iter().map(|s| s.to_string()).collect(),
                     optional: optional.contains(name),
+                    matches_target: true,
+                    matches_host: true,
+                    is_build: false,
+                    dep_is_proc_macro: false,
                 })
                 .collect(),
             optional_deps: optional.iter().map(|s| s.to_string()).collect(),
+            proc_macro: false,
         }
+    }
+
+    fn dependency(
+        name: &str,
+        package_id: &str,
+        features: &[&str],
+        optional: bool,
+        context_match: ContextMatch,
+        role: DependencyRole,
+    ) -> DepFeatureInfo {
+        let (matches_target, matches_host) = match context_match {
+            ContextMatch::Target => (true, false),
+            ContextMatch::Host => (false, true),
+            ContextMatch::Both => (true, true),
+        };
+        DepFeatureInfo {
+            name: name.to_string(),
+            package_id: package_id.to_string(),
+            uses_default_features: false,
+            features: features.iter().map(|feature| feature.to_string()).collect(),
+            optional,
+            matches_target,
+            matches_host,
+            is_build: matches!(role, DependencyRole::Build),
+            dep_is_proc_macro: matches!(role, DependencyRole::ProcMacro),
+        }
+    }
+
+    fn feature_set(features: &[&str]) -> BTreeSet<String> {
+        features.iter().map(|feature| feature.to_string()).collect()
+    }
+
+    enum ContextMatch {
+        Target,
+        Host,
+        Both,
+    }
+
+    enum DependencyRole {
+        Normal,
+        Build,
+        ProcMacro,
     }
 
     #[test]
@@ -378,6 +513,242 @@ mod tests {
         let c_feats = result_raw.features.get("C").unwrap();
         assert!(c_feats.contains("x"), "C missing feature x: {:?}", c_feats);
         assert!(c_feats.contains("y"), "C missing feature y: {:?}", c_feats);
+    }
+
+    #[test]
+    fn host_lift_keeps_features_and_optional_dependencies_separate() {
+        let mut packages = HashMap::new();
+        let mut root = make_package(&[], &[], &[]);
+        root.dependencies = vec![
+            dependency(
+                "macro",
+                "macro",
+                &[],
+                false,
+                ContextMatch::Both,
+                DependencyRole::ProcMacro,
+            ),
+            dependency(
+                "utility",
+                "utility",
+                &["target"],
+                false,
+                ContextMatch::Both,
+                DependencyRole::Normal,
+            ),
+        ];
+        packages.insert("root".to_string(), root);
+
+        let mut proc_macro = make_package(&[], &[], &[]);
+        proc_macro.proc_macro = true;
+        proc_macro.dependencies = vec![dependency(
+            "utility",
+            "utility",
+            &["host", "with-host-dep"],
+            false,
+            ContextMatch::Both,
+            DependencyRole::Normal,
+        )];
+        packages.insert("macro".to_string(), proc_macro);
+
+        let mut utility = make_package(
+            &[
+                ("target", &[]),
+                ("host", &[]),
+                ("with-host-dep", &["dep:host-dep"]),
+            ],
+            &[],
+            &["host-dep"],
+        );
+        utility.dependencies = vec![dependency(
+            "host-dep",
+            "host-dep",
+            &[],
+            true,
+            ContextMatch::Host,
+            DependencyRole::Normal,
+        )];
+        packages.insert("utility".to_string(), utility);
+        packages.insert("host-dep".to_string(), make_package(&[], &[], &[]));
+
+        let resolution = resolve_features(&packages, &[("root".to_string(), vec![])]);
+
+        assert_eq!(
+            resolution.features.get("utility"),
+            Some(&feature_set(&["target"]))
+        );
+        assert_eq!(
+            resolution.host_features.get("utility"),
+            Some(&feature_set(&["host", "with-host-dep"]))
+        );
+        assert!(!resolution
+            .active_optional_deps
+            .contains(&("utility".into(), "host-dep".into())));
+        assert!(resolution
+            .host_active_optional_deps
+            .contains(&("utility".into(), "host-dep".into())));
+        assert!(!resolution.features.contains_key("host-dep"));
+        assert!(resolution.host_features.contains_key("host-dep"));
+    }
+
+    #[test]
+    fn owning_context_selects_optional_build_dependencies() {
+        let mut packages = HashMap::new();
+        let mut root = make_package(&[], &[], &[]);
+        root.dependencies = vec![
+            dependency(
+                "owner",
+                "owner",
+                &["target-build"],
+                false,
+                ContextMatch::Both,
+                DependencyRole::Normal,
+            ),
+            dependency(
+                "macro",
+                "macro",
+                &[],
+                false,
+                ContextMatch::Both,
+                DependencyRole::ProcMacro,
+            ),
+        ];
+        packages.insert("root".to_string(), root);
+
+        let mut proc_macro = make_package(&[], &[], &[]);
+        proc_macro.proc_macro = true;
+        proc_macro.dependencies = vec![dependency(
+            "owner",
+            "owner",
+            &["host-build"],
+            false,
+            ContextMatch::Both,
+            DependencyRole::Normal,
+        )];
+        packages.insert("macro".to_string(), proc_macro);
+
+        let mut owner = make_package(
+            &[
+                ("target-build", &["dep:target-tool"]),
+                ("host-build", &["dep:host-tool"]),
+            ],
+            &[],
+            &["target-tool", "host-tool"],
+        );
+        owner.dependencies = vec![
+            dependency(
+                "target-tool",
+                "target-tool",
+                &[],
+                true,
+                ContextMatch::Host,
+                DependencyRole::Build,
+            ),
+            dependency(
+                "host-tool",
+                "host-tool",
+                &[],
+                true,
+                ContextMatch::Host,
+                DependencyRole::Build,
+            ),
+        ];
+        packages.insert("owner".to_string(), owner);
+        packages.insert("target-tool".to_string(), make_package(&[], &[], &[]));
+        packages.insert("host-tool".to_string(), make_package(&[], &[], &[]));
+
+        let resolution = resolve_features(&packages, &[("root".to_string(), vec![])]);
+
+        assert!(resolution
+            .active_optional_deps
+            .contains(&("owner".into(), "target-tool".into())));
+        assert!(!resolution
+            .active_optional_deps
+            .contains(&("owner".into(), "host-tool".into())));
+        assert!(resolution
+            .host_active_optional_deps
+            .contains(&("owner".into(), "host-tool".into())));
+        assert!(!resolution
+            .host_active_optional_deps
+            .contains(&("owner".into(), "target-tool".into())));
+    }
+
+    #[test]
+    fn target_eligibility_precedes_proc_macro_host_transition() {
+        let mut packages = HashMap::new();
+        let mut root = make_package(&[], &[], &[]);
+        root.dependencies = vec![
+            dependency(
+                "wasm-macro",
+                "wasm-macro",
+                &[],
+                false,
+                ContextMatch::Target,
+                DependencyRole::ProcMacro,
+            ),
+            dependency(
+                "native-macro",
+                "native-macro",
+                &[],
+                false,
+                ContextMatch::Host,
+                DependencyRole::ProcMacro,
+            ),
+            dependency(
+                "shared",
+                "shared",
+                &["target"],
+                false,
+                ContextMatch::Both,
+                DependencyRole::Normal,
+            ),
+        ];
+        packages.insert("root".to_string(), root);
+
+        let mut wasm_macro = make_package(&[], &[], &[]);
+        wasm_macro.proc_macro = true;
+        wasm_macro.dependencies = vec![dependency(
+            "shared",
+            "shared",
+            &["wasm-macro"],
+            false,
+            ContextMatch::Both,
+            DependencyRole::Normal,
+        )];
+        packages.insert("wasm-macro".to_string(), wasm_macro);
+
+        let mut native_macro = make_package(&[], &[], &[]);
+        native_macro.proc_macro = true;
+        native_macro.dependencies = vec![dependency(
+            "shared",
+            "shared",
+            &["native-macro"],
+            false,
+            ContextMatch::Both,
+            DependencyRole::Normal,
+        )];
+        packages.insert("native-macro".to_string(), native_macro);
+        packages.insert(
+            "shared".to_string(),
+            make_package(
+                &[("target", &[]), ("wasm-macro", &[]), ("native-macro", &[])],
+                &[],
+                &[],
+            ),
+        );
+
+        let resolution = resolve_features(&packages, &[("root".to_string(), vec![])]);
+
+        assert!(resolution.host_features.contains_key("wasm-macro"));
+        assert!(!resolution.host_features.contains_key("native-macro"));
+        assert_eq!(
+            resolution.features.get("shared"),
+            Some(&feature_set(&["target"]))
+        );
+        assert_eq!(
+            resolution.host_features.get("shared"),
+            Some(&feature_set(&["wasm-macro"]))
+        );
     }
 
     /// `dep:foo` activates the dep but does NOT create feature "foo".
@@ -605,6 +976,10 @@ mod tests {
                         uses_default_features: false,
                         features: vec![],
                         optional: true,
+                        matches_target: true,
+                        matches_host: true,
+                        is_build: false,
+                        dep_is_proc_macro: false,
                     },
                     DepFeatureInfo {
                         name: "leaf".into(),
@@ -612,9 +987,14 @@ mod tests {
                         uses_default_features: true,
                         features: vec!["extra".into()],
                         optional: false,
+                        matches_target: true,
+                        matches_host: true,
+                        is_build: false,
+                        dep_is_proc_macro: false,
                     },
                 ],
                 optional_deps: ["leaf".to_string()].into_iter().collect(),
+                proc_macro: false,
             },
         );
         packages.insert(
