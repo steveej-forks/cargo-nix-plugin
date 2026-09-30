@@ -1076,6 +1076,134 @@ name = "d"
 version = "0.1.0"
 "#;
 
+    fn proc_macro_feature_metadata() -> String {
+        let id = |name: &str| format!("path+file:///test/{name}#{name}@0.1.0");
+        let target = |name: &str, proc_macro: bool| {
+            let kind = if proc_macro { "proc-macro" } else { "lib" };
+            serde_json::json!({
+                "kind": [kind],
+                "crate_types": [kind],
+                "name": name,
+                "src_path": format!("/test/{name}/src/lib.rs"),
+                "edition": "2021",
+                "doc": true,
+                "doctest": true,
+                "test": true
+            })
+        };
+        let package = |name: &str,
+                       proc_macro: bool,
+                       dependencies: Vec<serde_json::Value>,
+                       features: serde_json::Value| {
+            serde_json::json!({
+                "name": name,
+                "version": "0.1.0",
+                "id": id(name),
+                "source": null,
+                "dependencies": dependencies,
+                "targets": [target(name, proc_macro)],
+                "features": features,
+                "manifest_path": format!("/test/{name}/Cargo.toml"),
+                "edition": "2021"
+            })
+        };
+        let dependency = |name: &str, target: Option<&str>, optional: bool, features: Vec<&str>| {
+            serde_json::json!({
+                "name": name,
+                "source": null,
+                "req": "*",
+                "kind": null,
+                "optional": optional,
+                "uses_default_features": false,
+                "features": features,
+                "target": target,
+                "rename": null,
+                "registry": null,
+                "path": format!("/test/{name}")
+            })
+        };
+
+        serde_json::json!({
+            "packages": [
+                package(
+                    "consumer",
+                    false,
+                    vec![dependency(
+                        "macro",
+                        Some("cfg(target_arch = \"wasm32\")"),
+                        false,
+                        vec!["with-marker"]
+                    )],
+                    serde_json::json!({})
+                ),
+                package(
+                    "macro",
+                    true,
+                    vec![dependency("marker", None, true, vec![])],
+                    serde_json::json!({ "with-marker": ["dep:marker"] })
+                ),
+                package("marker", false, vec![], serde_json::json!({}))
+            ],
+            "workspace_members": [id("consumer"), id("macro"), id("marker")],
+            "workspace_default_members": [id("consumer"), id("macro"), id("marker")],
+            "resolve": {
+                "root": null,
+                "nodes": [
+                    {
+                        "id": id("consumer"),
+                        "dependencies": [id("macro")],
+                        "deps": [{
+                            "name": "macro",
+                            "pkg": id("macro"),
+                            "dep_kinds": [{
+                                "kind": null,
+                                "target": "cfg(target_arch = \"wasm32\")"
+                            }]
+                        }],
+                        "features": []
+                    },
+                    {
+                        "id": id("macro"),
+                        "dependencies": [id("marker")],
+                        "deps": [{
+                            "name": "marker",
+                            "pkg": id("marker"),
+                            "dep_kinds": [{ "kind": null, "target": null }]
+                        }],
+                        "features": ["with-marker"]
+                    },
+                    {
+                        "id": id("marker"),
+                        "dependencies": [],
+                        "deps": [],
+                        "features": []
+                    }
+                ]
+            },
+            "target_directory": "/test/target",
+            "build_directory": "/test/target",
+            "version": 1,
+            "workspace_root": "/test",
+            "metadata": null
+        })
+        .to_string()
+    }
+
+    const PROC_MACRO_FEATURE_CARGO_LOCK: &str = r#"
+version = 4
+[[package]]
+name = "consumer"
+version = "0.1.0"
+dependencies = ["macro"]
+[[package]]
+name = "macro"
+version = "0.1.0"
+dependencies = ["marker"]
+[[package]]
+name = "marker"
+version = "0.1.0"
+"#;
+
     fn platform_split_feature_metadata() -> String {
         let id = |name: &str| format!("path+file:///test/{name}#{name}@0.1.0");
         let package =
@@ -1325,6 +1453,106 @@ version = "0.1.0"
                 .collect::<Vec<_>>(),
             ["middle"]
         );
+    }
+
+    #[test]
+    fn metadata_resolution_separates_coincident_target_and_host_contexts() {
+        let result = resolve_workspace(
+            &platform_split_feature_metadata(),
+            PLATFORM_SPLIT_CARGO_LOCK,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            Some(&["root".to_string()]),
+            &[],
+            true,
+        )
+        .expect("coincident-triple feature resolution failed");
+
+        assert_eq!(
+            result.crates["middle"].resolved_default_features,
+            ["target-owner"]
+        );
+        assert_eq!(
+            result.crates["middle"].host_resolved_features,
+            ["host-owner"]
+        );
+        assert_eq!(
+            result.crates["middle"]
+                .build_dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["target-build"]
+        );
+        assert_eq!(
+            result.crates["middle"]
+                .host_build_dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["host-build"]
+        );
+    }
+
+    #[test]
+    fn selected_proc_macro_metadata_root_uses_host_features_and_dependencies() {
+        let result = resolve_workspace(
+            &proc_macro_feature_metadata(),
+            PROC_MACRO_FEATURE_CARGO_LOCK,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            Some(&["macro".to_string()]),
+            &["macro/with-marker".to_string()],
+            true,
+        )
+        .expect("proc-macro root resolution failed");
+
+        let root = &result.crates["macro"];
+        assert!(root.resolved_default_features.is_empty());
+        assert_eq!(root.host_resolved_features, ["with-marker"]);
+        assert!(root.dependencies.is_empty());
+        assert_eq!(
+            root.host_dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["marker"]
+        );
+    }
+
+    #[test]
+    fn target_specific_proc_macro_edge_enters_host_after_target_eligibility() {
+        let metadata = proc_macro_feature_metadata();
+        let selected = resolve_workspace(
+            &metadata,
+            PROC_MACRO_FEATURE_CARGO_LOCK,
+            &wasm32_unknown_unknown(),
+            &linux_x86_64(),
+            Some(&["consumer".to_string()]),
+            &[],
+            true,
+        )
+        .expect("target-specific proc-macro resolution failed");
+
+        assert_eq!(
+            selected.crates["macro"].host_resolved_features,
+            ["with-marker"]
+        );
+        assert!(selected.crates["macro"]
+            .resolved_default_features
+            .is_empty());
+
+        let excluded = resolve_workspace(
+            &metadata,
+            PROC_MACRO_FEATURE_CARGO_LOCK,
+            &linux_x86_64(),
+            &linux_x86_64(),
+            Some(&["consumer".to_string()]),
+            &[],
+            true,
+        )
+        .expect("ineligible target-specific proc-macro resolution failed");
+        assert!(excluded.crates["macro"].host_resolved_features.is_empty());
     }
 
     #[test]

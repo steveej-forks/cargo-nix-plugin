@@ -140,10 +140,8 @@
   # src another way (a `buildRustCrateForPkgs` interceptor keyed on
   # `args.crateName`; `localSrc` gets relPath="" for these).
   allowExternalPathDeps ? false,
-  # Registry crates to force-treat as proc-macros. The sparse index has
-  # no crate-type field, so lockfile-mode resolves them as `procMacro =
-  # false`, mis-routing them into the target graph under an isHost
-  # caller. Default [] leaves drvPaths unchanged.
+  # Registry crates to classify as proc-macros before lockfile feature
+  # resolution. Sparse indexes do not expose crate types.
   procMacroCrates ? [ ],
 }:
 
@@ -329,7 +327,12 @@ let
     {
       target = resolvedTarget;
       inherit hostTarget;
-      inherit rootPackages rootFeatures noDefaultFeatures;
+      inherit
+        rootPackages
+        rootFeatures
+        noDefaultFeatures
+        procMacroCrates
+        ;
     }
     // (
       if metadata != null then
@@ -415,6 +418,7 @@ let
               inherit hostTarget;
               rootFeatures = allWorkspaceFeatures;
               noDefaultFeatures = false;
+              inherit procMacroCrates;
               manifestPath = if manifestPath != null then manifestPath else "${src}/Cargo.toml";
             }
             // lib.optionalAttrs (cargoHome != null) { inherit cargoHome; }
@@ -554,10 +558,7 @@ let
         let
           depCrateInfo = resolved'.crates.${dep.packageId} or null;
         in
-        if
-          depCrateInfo != null
-          && ((depCrateInfo.procMacro or false) || lib.elem depCrateInfo.crateName procMacroCrates)
-        then
+        if depCrateInfo != null && (depCrateInfo.procMacro or false) then
           self.build.cratesLibOnly.${dep.packageId}
         else
           self.cratesLibOnly.${dep.packageId};
@@ -607,7 +608,7 @@ let
           crateRenames
           ;
         features = if isHost then crateInfo.hostResolvedFeatures else crateInfo.resolvedDefaultFeatures;
-        procMacro = (crateInfo.procMacro or false) || lib.elem crateInfo.crateName procMacroCrates;
+        procMacro = crateInfo.procMacro or false;
       }
       # Only ever pass crateBin to *suppress* bins on the lib-only variant.
       # Never forward crateInfo.crateBin: that is only the explicit [[bin]]
@@ -644,6 +645,20 @@ let
     );
 
   builtCrates = mkBuiltByPackageIdByPkgs resolved pkgs false;
+
+  workspaceRootBuild =
+    resolved': graphs: packageId:
+    if (resolved'.crates.${packageId}.procMacro or false) then
+      graphs.build.crates.${packageId}
+    else
+      graphs.crates.${packageId};
+
+  workspaceRootLib =
+    resolved': graphs: packageId:
+    if (resolved'.crates.${packageId}.procMacro or false) then
+      graphs.build.cratesLibOnly.${packageId}
+    else
+      graphs.cratesLibOnly.${packageId};
 
   # --- Clippy support ---
   # clippy-driver is a drop-in replacement for rustc.  We build a small
@@ -762,7 +777,7 @@ let
     ${lib.concatMapStringsSep "\n" (
       name:
       let
-        build = clippyCrates.crates.${resolved.workspaceMembers.${name}};
+        build = workspaceRootBuild clippyResolved clippyCrates resolved.workspaceMembers.${name};
       in
       ''
         cp ${build}/share/cargo-nix/clippy-diagnostics.jsonl "$out/${name}.jsonl"
@@ -785,9 +800,9 @@ in
   workspaceMembers = lib.mapAttrs (
     name: packageId:
     let
-      build = builtCrates.crates.${packageId};
+      build = workspaceRootBuild resolved builtCrates packageId;
       crateInfo = resolved.crates.${packageId};
-      reusableRootLib = builtCrates.cratesLibOnly.${packageId};
+      reusableRootLib = workspaceRootLib resolved builtCrates packageId;
       hasLibrary = (crateInfo.libPath or null) != null || (crateInfo.libCrateTypes or [ ]) != [ ];
       terminalOverride = {
         terminalArtifacts = "discard";
@@ -926,7 +941,7 @@ in
     if resolved.root != null then
       {
         packageId = resolved.root;
-        build = builtCrates.crates.${resolved.root};
+        build = workspaceRootBuild resolved builtCrates resolved.root;
       }
     else
       null;
@@ -934,7 +949,7 @@ in
   allWorkspaceMembers = pkgs.symlinkJoin {
     name = "all-workspace-members";
     paths = lib.mapAttrsToList (
-      _name: packageId: builtCrates.crates.${packageId}
+      _name: packageId: workspaceRootBuild resolved builtCrates packageId
     ) resolved.workspaceMembers;
   };
 
@@ -945,7 +960,7 @@ in
     workspaceMembers = lib.mapAttrs (
       name: packageId:
       let
-        build = clippyCrates.crates.${packageId};
+        build = workspaceRootBuild clippyResolved clippyCrates packageId;
       in
       {
         inherit packageId build;
@@ -963,7 +978,7 @@ in
     allWorkspaceMembers = pkgs.symlinkJoin {
       name = "all-workspace-members-clippy";
       paths = lib.mapAttrsToList (
-        _name: packageId: clippyCrates.crates.${packageId}
+        _name: packageId: workspaceRootBuild clippyResolved clippyCrates packageId
       ) resolved.workspaceMembers;
     };
 

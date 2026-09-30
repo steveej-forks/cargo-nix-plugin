@@ -1,0 +1,3 @@
+[workspace]
+members = ["macro", "marker"]
+resolver = "2"
