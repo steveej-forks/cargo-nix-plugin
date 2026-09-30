@@ -1,0 +1,13 @@
+[package]
+name = "macro"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+proc-macro = true
+
+[features]
+with-marker = ["dep:marker"]
+
+[dependencies]
+marker = { path = "../marker", optional = true }

@@ -41,6 +41,10 @@ struct PluginInput {
     /// Disable default features on root packages.
     #[serde(default)]
     no_default_features: bool,
+    /// Registry crates whose sparse-index records do not expose their
+    /// proc-macro crate type.
+    #[serde(default)]
+    proc_macro_crates: Vec<String>,
     /// Path to CARGO_HOME (for registry index lookup in lockfile resolve mode).
     /// Defaults to $CARGO_HOME or ~/.cargo.
     #[serde(default)]
@@ -122,6 +126,7 @@ fn validate_and_resolve(input: &PluginInput) -> Result<crate::resolve::Workspace
                 input.no_default_features,
                 &input.git_sources,
                 input.allow_external_path_deps,
+                &input.proc_macro_crates,
             )
         }
     }
@@ -249,6 +254,7 @@ mod tests {
             root_packages: None,
             root_features: vec![],
             no_default_features: false,
+            proc_macro_crates: vec![],
             cargo_home: None,
             git_sources: Default::default(),
             allow_external_path_deps: false,

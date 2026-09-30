@@ -41,6 +41,7 @@ struct LockPackage {
 /// `crates_io_index` is the (already normalized) sparse index URL used for
 /// crates whose lockfile source is crates.io — callers obtain it via
 /// [`registry::resolve_crates_io_index`].
+/// `proc_macro_crates` supplies crate-type facts absent from sparse indexes.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_from_lockfile(
     workspace_root: &Path,
@@ -54,6 +55,7 @@ pub fn resolve_from_lockfile(
     no_default_features: bool,
     git_sources: &HashMap<String, PathBuf>,
     allow_external_path_deps: bool,
+    proc_macro_crates: &[String],
 ) -> Result<WorkspaceResult, String> {
     // 1. Parse Cargo.lock
     let lock_packages = parse_lock_packages(cargo_lock)?;
@@ -354,7 +356,11 @@ pub fn resolve_from_lockfile(
                     features: features_btree,
                     resolved_default_features: Vec::new(), // filled in below
                     host_resolved_features: Vec::new(),    // filled in below
-                    proc_macro: path_member.map(|m| m.proc_macro).unwrap_or(false),
+                    proc_macro: path_member.map(|m| m.proc_macro).unwrap_or_else(|| {
+                        proc_macro_crates
+                            .iter()
+                            .any(|crate_name| crate_name == &pkg.name)
+                    }),
                     build: path_member.and_then(|m| m.build_script.clone()),
                     lib_path: path_member.and_then(|m| m.lib_path.clone()),
                     lib_name: path_member.and_then(|m| m.lib_name.clone()),
@@ -1176,6 +1182,7 @@ source = "git+https://example.com/repo?branch=main#abc123"
             false,
             &git_sources,
             false,
+            &[],
         )
         .unwrap();
 
@@ -1300,6 +1307,7 @@ version = "0.1.0"
             false,
             &HashMap::new(),
             false,
+            &[],
         )
         .unwrap();
 
@@ -1367,6 +1375,7 @@ version = "0.1.0"
             false,
             &HashMap::new(),
             false,
+            &[],
         )
         .unwrap();
 
@@ -1425,6 +1434,7 @@ version = "0.1.0"
             false,
             &HashMap::new(),
             false,
+            &[],
         )
         .unwrap();
 
@@ -1496,6 +1506,7 @@ version = "0.1.0"
             false,
             &HashMap::new(),
             false,
+            &[],
         )
         .unwrap_err();
         assert!(
@@ -1565,6 +1576,7 @@ version = "0.1.0"
             true, // noDefaultFeatures — isolate the seeding under test
             &HashMap::new(),
             false,
+            &[],
         )
         .unwrap();
 
@@ -1594,6 +1606,7 @@ version = "0.1.0"
             true,
             &HashMap::new(),
             false,
+            &[],
         )
         .unwrap();
 
@@ -1615,6 +1628,40 @@ version = "0.1.0"
                 .map(|dependency| dependency.package_id.as_str())
                 .collect::<Vec<_>>(),
             ["host-build"]
+        );
+    }
+
+    #[test]
+    fn selected_proc_macro_root_uses_host_features_and_dependencies() {
+        let ws = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/proc-macro-workspace");
+        let cargo_lock = std::fs::read_to_string(ws.join("Cargo.lock")).unwrap();
+
+        let result = resolve_from_lockfile(
+            &ws,
+            &cargo_lock,
+            &ws,
+            "sparse+https://index.crates.io/",
+            &linux_target(),
+            &linux_target(),
+            Some(&["macro".into()]),
+            &["macro/with-marker".into()],
+            true,
+            &HashMap::new(),
+            false,
+            &[],
+        )
+        .unwrap();
+
+        let root = &result.crates["macro"];
+        assert!(root.resolved_default_features.is_empty());
+        assert_eq!(root.host_resolved_features, ["with-marker"]);
+        assert!(root.dependencies.is_empty());
+        assert_eq!(
+            root.host_dependencies
+                .iter()
+                .map(|dependency| dependency.package_id.as_str())
+                .collect::<Vec<_>>(),
+            ["marker"]
         );
     }
 
@@ -1691,6 +1738,7 @@ version = "0.1.0"
             true,
             &HashMap::new(),
             false,
+            &[],
         )
         .unwrap();
 
@@ -1711,6 +1759,7 @@ version = "0.1.0"
             false,
             &HashMap::new(),
             false,
+            &[],
         )
         .unwrap();
 
@@ -1739,6 +1788,7 @@ version = "0.1.0"
             false,
             &HashMap::new(),
             false,
+            &[],
         )
         .unwrap_err();
         assert!(

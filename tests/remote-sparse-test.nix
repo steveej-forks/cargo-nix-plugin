@@ -74,11 +74,31 @@ pkgs.runCommand "cargo-nix-plugin-remote-sparse-test"
           cargoNix = import ${pluginSrc}/lib {
             inherit pkgs;
             manifestPath = \"$WORKSPACE/Cargo.toml\";
+            procMacroCrates = [ \"serde_derive\" ];
+            buildRustCrateForPkgs = _cratePkgs: _base: { isHost ? false }: args:
+              let
+                capture = captured: captured // {
+                  override = more: capture (captured // more);
+                  overrideAttrs = update: capture (captured // update captured);
+                };
+              in
+              capture (args // { inherit isHost; });
           };
+          sampleLib = cargoNix.workspaceMembers.sample-lib.build;
+          serde = builtins.head (builtins.filter (dep: dep.crateName == \"serde\") sampleLib.dependencies);
+          serdeDerive = builtins.head (
+            builtins.filter (dep: dep.crateName == \"serde_derive\") serde.dependencies
+          );
         in {
           serdeDeps = map (d: d.name) cargoNix.resolved.crates.serde.dependencies;
           httpDeps  = map (d: d.name) cargoNix.resolved.crates.http.dependencies;
           httpLinks = cargoNix.resolved.crates.http.links or null;
+          serdeDeriveProcMacro = cargoNix.resolved.crates.serde_derive.procMacro;
+          serdeDeriveTargetFeatures = cargoNix.resolved.crates.serde_derive.resolvedDefaultFeatures;
+          serdeDeriveHostFeatures = cargoNix.resolved.crates.serde_derive.hostResolvedFeatures;
+          serdeDeriveBuildIsHost = serdeDerive.isHost;
+          serdeDeriveBuildFeatures = serdeDerive.features;
+          synHostFeatures = cargoNix.resolved.crates.syn.hostResolvedFeatures;
         }
       " | tee result.json
 
@@ -90,6 +110,13 @@ pkgs.runCommand "cargo-nix-plugin-remote-sparse-test"
     jq -e '.serdeDeps | length > 0' result.json
     jq -e '.httpDeps  | length > 0' result.json
     jq -e '.httpDeps  | index("bytes") != null' result.json
+
+    jq -e '.serdeDeriveProcMacro == true' result.json
+    jq -e '.serdeDeriveTargetFeatures == []' result.json
+    jq -e '.serdeDeriveHostFeatures == ["default"]' result.json
+    jq -e '.serdeDeriveBuildIsHost == true' result.json
+    jq -e '.serdeDeriveBuildFeatures == ["default"]' result.json
+    jq -e '.synHostFeatures | index("proc-macro") != null' result.json
 
     # Fixture sets links on http; build-rust-crate takes it from Cargo.toml.
     jq -e '.httpLinks == null' result.json
