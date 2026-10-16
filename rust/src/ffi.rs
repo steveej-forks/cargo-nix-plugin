@@ -6,137 +6,13 @@
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 
-use crate::cfg_eval::TargetDescription;
-use crate::resolve::{resolve_workspace, API_LEVEL};
+use crate::resolve::API_LEVEL;
 
 /// Expose [`API_LEVEL`] to the C++ shim for `builtins.__cargoNixApiLevel`,
 /// so lib/ can detect a skewed .so before calling the resolver.
 #[no_mangle]
 pub extern "C" fn cargo_nix_api_level() -> u32 {
     API_LEVEL
-}
-
-/// Input from the Nix side — the entire attrset serialized as JSON.
-///
-/// Two modes:
-/// 1. Explicit: `metadata` + `cargoLock` provided (pre-generated cargo metadata JSON)
-/// 2. Lockfile: `manifestPath` provided (parses Cargo.lock + registry index, no cargo subprocess)
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PluginInput {
-    /// Explicit cargo metadata JSON (mode 1)
-    metadata: Option<String>,
-    /// Explicit Cargo.lock contents (required with metadata)
-    cargo_lock: Option<String>,
-    /// Path to Cargo.toml (mode 2 — lockfile resolve)
-    manifest_path: Option<String>,
-    target: TargetDescription,
-    host_target: TargetDescription,
-    /// Workspace members to seed as feature-resolution roots.
-    #[serde(default)]
-    root_packages: Option<Vec<String>>,
-    /// Features to enable on the root package.
-    #[serde(default)]
-    root_features: Vec<String>,
-    /// Disable default features on root packages.
-    #[serde(default)]
-    no_default_features: bool,
-    /// Registry crates whose sparse-index records do not expose their
-    /// proc-macro crate type.
-    #[serde(default)]
-    proc_macro_crates: Vec<String>,
-    /// Path to CARGO_HOME (for registry index lookup in lockfile resolve mode).
-    /// Defaults to $CARGO_HOME or ~/.cargo.
-    #[serde(default)]
-    cargo_home: Option<String>,
-    /// Pre-fetched git checkouts, keyed by `"${url}#${rev}"` (url stripped of
-    /// `git+` prefix and `?query`). Supplied by `lib/default.nix` so the
-    /// resolver can read each git crate's Cargo.toml without doing IO itself.
-    #[serde(default)]
-    git_sources: std::collections::HashMap<String, std::path::PathBuf>,
-    /// Allow `path = "..."` dependencies that point OUTSIDE the workspace
-    /// root. Default false (hard error) because the default `localSrc`
-    /// hands back the workspace `src`, so an out-of-tree path-dep would
-    /// silently build against the wrong directory. Opt in only when the
-    /// caller supplies src for those crates some other way (e.g. a
-    /// `buildRustCrateForPkgs` interceptor keyed on crateName).
-    #[serde(default)]
-    allow_external_path_deps: bool,
-}
-
-/// Validate input and resolve the workspace using the appropriate mode.
-fn validate_and_resolve(input: &PluginInput) -> Result<crate::resolve::WorkspaceResult, String> {
-    match (&input.metadata, &input.manifest_path) {
-        (Some(_), Some(_)) => {
-            Err("Provide either 'metadata' or 'manifestPath', not both.".to_string())
-        }
-        (None, None) => Err(
-            "Provide either 'metadata' (pre-generated cargo metadata JSON) or \
-                 'manifestPath' (path to Cargo.toml for lockfile resolve)."
-                .to_string(),
-        ),
-        // Mode 1: explicit cargo metadata JSON
-        (Some(metadata), None) => {
-            let cargo_lock = input
-                .cargo_lock
-                .as_deref()
-                .ok_or("'cargoLock' is required when 'metadata' is provided.")?;
-            resolve_workspace(
-                metadata,
-                cargo_lock,
-                &input.target,
-                &input.host_target,
-                input.root_packages.as_deref(),
-                &input.root_features,
-                input.no_default_features,
-            )
-        }
-        // Mode 2: lockfile resolve from Cargo.lock + registry index
-        (None, Some(manifest_path)) => {
-            let workspace_root = std::path::Path::new(manifest_path)
-                .parent()
-                .ok_or_else(|| format!("Cannot determine parent directory of {manifest_path}"))?;
-            let lock_path = workspace_root.join("Cargo.lock");
-            let cargo_lock_str = std::fs::read_to_string(&lock_path)
-                .map_err(|e| format!("Failed to read {}: {e}", lock_path.display()))?;
-
-            let cargo_home = input
-                .cargo_home
-                .as_deref()
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    std::env::var("CARGO_HOME")
-                        .ok()
-                        .map(std::path::PathBuf::from)
-                })
-                .unwrap_or_else(|| dirs_home().join(".cargo"));
-
-            let crates_io_index =
-                crate::registry::resolve_crates_io_index(None, workspace_root, &cargo_home);
-
-            crate::lockfile_resolve::resolve_from_lockfile(
-                workspace_root,
-                &cargo_lock_str,
-                &cargo_home,
-                &crates_io_index,
-                &input.target,
-                &input.host_target,
-                input.root_packages.as_deref(),
-                &input.root_features,
-                input.no_default_features,
-                &input.git_sources,
-                input.allow_external_path_deps,
-                &input.proc_macro_crates,
-            )
-        }
-    }
-}
-
-/// Get the user's home directory.
-fn dirs_home() -> std::path::PathBuf {
-    std::env::var("HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|_| std::path::PathBuf::from("/root"))
 }
 
 /// Resolve a cargo workspace. Input and output are JSON strings.
@@ -159,16 +35,7 @@ pub unsafe extern "C" fn resolve_cargo_workspace(
         }
     };
 
-    let input: PluginInput = match serde_json::from_str(input_str) {
-        Ok(v) => v,
-        Err(e) => {
-            let msg = CString::new(format!("Failed to parse plugin input: {e}")).unwrap();
-            unsafe { *err_out = msg.into_raw() };
-            return 1;
-        }
-    };
-
-    match validate_and_resolve(&input) {
+    match crate::input::resolve_json(input_str, crate::input::ResolverAccess::Plugin) {
         Ok(result) => {
             let json = serde_json::to_string(&result).unwrap();
             let cstr = CString::new(json).unwrap();
@@ -176,7 +43,7 @@ pub unsafe extern "C" fn resolve_cargo_workspace(
             0
         }
         Err(e) => {
-            let msg = CString::new(e).unwrap();
+            let msg = CString::new(e.to_string()).unwrap();
             unsafe { *err_out = msg.into_raw() };
             1
         }
@@ -204,23 +71,8 @@ mod tests {
         assert_eq!(cargo_nix_api_level(), API_LEVEL);
     }
 
-    #[test]
-    fn plugin_input_requires_host_target() {
-        let err = serde_json::from_value::<PluginInput>(serde_json::json!({
-            "metadata": "{}",
-            "cargoLock": "",
-            "target": linux_x86_64(),
-        }))
-        .expect_err("hostTarget must be required at API level 5");
-
-        assert!(
-            err.to_string().contains("hostTarget"),
-            "missing-field error must name hostTarget: {err}"
-        );
-    }
-
-    fn linux_x86_64() -> TargetDescription {
-        TargetDescription {
+    fn linux_x86_64() -> crate::cfg_eval::TargetDescription {
+        crate::cfg_eval::TargetDescription {
             name: "x86_64-unknown-linux-gnu".to_string(),
             os: "linux".to_string(),
             arch: "x86_64".to_string(),
@@ -245,22 +97,15 @@ mod tests {
     fn lockfile_resolves_own_workspace() {
         let manifest_path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
 
-        let input = PluginInput {
-            metadata: None,
-            cargo_lock: None,
-            manifest_path: Some(manifest_path.to_string()),
-            target: linux_x86_64(),
-            host_target: linux_x86_64(),
-            root_packages: None,
-            root_features: vec![],
-            no_default_features: false,
-            proc_macro_crates: vec![],
-            cargo_home: None,
-            git_sources: Default::default(),
-            allow_external_path_deps: false,
-        };
+        let input = serde_json::json!({
+            "manifestPath": manifest_path,
+            "target": linux_x86_64(),
+            "hostTarget": linux_x86_64(),
+        });
 
-        let result = validate_and_resolve(&input).expect("lockfile resolution failed");
+        let result =
+            crate::input::resolve_json(&input.to_string(), crate::input::ResolverAccess::Plugin)
+                .expect("lockfile resolution failed");
 
         // This crate itself should be a workspace member
         assert!(

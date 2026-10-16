@@ -16,6 +16,7 @@ pub mod cargo_config;
 pub mod cfg_eval;
 pub mod feature_resolve;
 pub mod ffi;
+pub mod input;
 pub mod lockfile;
 pub mod lockfile_resolve;
 pub mod registry;
