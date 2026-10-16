@@ -27,7 +27,7 @@ impl std::fmt::Display for InputError {
         match self {
             Self::Parse(error) => write!(f, "Failed to parse plugin input: {error}"),
             Self::OfflineInputsRequired => f.write_str(
-                "Standalone lockfile resolution requires explicit offline registry inputs; use metadata mode.",
+                "Standalone lockfile resolution requires explicit storeDir and cargoHome inputs.",
             ),
             Self::Resolve(error) => f.write_str(error),
         }
@@ -62,6 +62,10 @@ struct PluginInput {
     proc_macro_crates: Vec<String>,
     #[serde(default)]
     cargo_home: Option<String>,
+    #[serde(default)]
+    crates_io_index: Option<String>,
+    #[serde(default)]
+    store_dir: Option<std::path::PathBuf>,
     #[serde(default)]
     git_sources: std::collections::HashMap<String, std::path::PathBuf>,
     #[serde(default)]
@@ -111,9 +115,6 @@ fn validate_and_resolve(
             .map_err(InputError::Resolve)
         }
         (None, Some(manifest_path)) => {
-            if matches!(access, ResolverAccess::Offline) {
-                return Err(InputError::OfflineInputsRequired);
-            }
             let workspace_root = std::path::Path::new(manifest_path)
                 .parent()
                 .ok_or_else(|| {
@@ -121,26 +122,58 @@ fn validate_and_resolve(
                         "Cannot determine parent directory of {manifest_path}"
                     ))
                 })?;
+            let (cargo_home, crates_io_index, registry_access) = match access {
+                ResolverAccess::Offline => {
+                    let (Some(store_dir), Some(cargo_home)) = (&input.store_dir, &input.cargo_home)
+                    else {
+                        return Err(InputError::OfflineInputsRequired);
+                    };
+                    validate_store_path(std::path::Path::new(manifest_path), store_dir)
+                        .map_err(InputError::Resolve)?;
+                    validate_store_path(std::path::Path::new(cargo_home), store_dir)
+                        .map_err(InputError::Resolve)?;
+                    for path in input.git_sources.values() {
+                        validate_store_path(path, store_dir).map_err(InputError::Resolve)?;
+                    }
+                    (
+                        std::path::PathBuf::from(cargo_home),
+                        crate::registry::normalize_index_url(
+                            input
+                                .crates_io_index
+                                .as_deref()
+                                .unwrap_or(crate::registry::CRATES_IO_SPARSE_URL),
+                        ),
+                        crate::registry::RegistryAccess::Offline { store_dir },
+                    )
+                }
+                ResolverAccess::Plugin => {
+                    let cargo_home = input
+                        .cargo_home
+                        .as_deref()
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| {
+                            std::env::var("CARGO_HOME")
+                                .ok()
+                                .map(std::path::PathBuf::from)
+                        })
+                        .unwrap_or_else(|| dirs_home().join(".cargo"));
+                    let index = crate::registry::resolve_crates_io_index(
+                        input.crates_io_index.as_deref(),
+                        workspace_root,
+                        &cargo_home,
+                    );
+                    (cargo_home, index, crate::registry::RegistryAccess::Online)
+                }
+            };
             let lock_path = workspace_root.join("Cargo.lock");
+            if let crate::registry::RegistryAccess::Offline { store_dir } = registry_access {
+                validate_store_path(&lock_path, store_dir).map_err(InputError::Resolve)?;
+            }
             let cargo_lock_str = std::fs::read_to_string(&lock_path).map_err(|e| {
                 InputError::Resolve(format!("Failed to read {}: {e}", lock_path.display()))
             })?;
 
-            let cargo_home = input
-                .cargo_home
-                .as_deref()
-                .map(std::path::PathBuf::from)
-                .or_else(|| {
-                    std::env::var("CARGO_HOME")
-                        .ok()
-                        .map(std::path::PathBuf::from)
-                })
-                .unwrap_or_else(|| dirs_home().join(".cargo"));
-
-            let crates_io_index =
-                crate::registry::resolve_crates_io_index(None, workspace_root, &cargo_home);
-
-            crate::lockfile_resolve::resolve_from_lockfile(
+            crate::lockfile_resolve::resolve_from_lockfile_with_access(
                 workspace_root,
                 &cargo_lock_str,
                 &cargo_home,
@@ -153,10 +186,37 @@ fn validate_and_resolve(
                 &input.git_sources,
                 input.allow_external_path_deps,
                 &input.proc_macro_crates,
+                registry_access,
             )
             .map_err(InputError::Resolve)
         }
     }
+}
+
+pub(crate) fn validate_store_path(
+    path: &std::path::Path,
+    store_dir: &std::path::Path,
+) -> Result<(), String> {
+    if !store_dir.is_absolute() || store_dir.parent().is_none() {
+        return Err("offline storeDir must name an absolute store directory".into());
+    }
+    if !path.is_absolute() || !path.starts_with(store_dir) {
+        return Err(format!(
+            "unsupported offline input {}: path is outside storeDir {}",
+            path.display(),
+            store_dir.display()
+        ));
+    }
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("missing offline input {}: {e}", path.display()))?;
+    if !canonical.starts_with(store_dir) {
+        return Err(format!(
+            "unsupported offline input {}: resolved path is outside storeDir {}",
+            path.display(),
+            store_dir.display()
+        ));
+    }
+    Ok(())
 }
 
 fn dirs_home() -> std::path::PathBuf {
