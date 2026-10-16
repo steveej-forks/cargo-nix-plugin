@@ -82,41 +82,139 @@ fn standalone_process_resolves_metadata_and_refuses_ambient_lockfile_inputs() {
         lockfile_request,
         "{".to_string(),
     ] {
-        let expected = resolve_json(&request, ResolverAccess::Offline);
-        let mut child = Command::new(env!("CARGO_BIN_EXE_cargo-nix-resolve"))
-            .env_clear()
-            .env("HOME", project.path())
-            .env("CARGO_HOME", project.path())
-            .current_dir(project.path())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(request.as_bytes())
-            .unwrap();
-        let output = child.wait_with_output().unwrap();
-        match expected {
-            Ok(expected) => {
-                assert!(output.status.success(), "{:?}", output);
-                assert!(output.stderr.is_empty());
-                let actual: WorkspaceResult = serde_json::from_slice(&output.stdout).unwrap();
-                assert_eq!(
-                    serde_json::to_value(actual).unwrap(),
-                    serde_json::to_value(expected).unwrap(),
-                );
+        assert_process(&request, project.path(), None);
+    }
+}
+
+fn assert_process(
+    request: &str,
+    project: &std::path::Path,
+    ambient_cargo_home: Option<&std::path::Path>,
+) {
+    let expected = resolve_json(request, ResolverAccess::Offline);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cargo-nix-resolve"))
+        .env_clear()
+        .env("HOME", project)
+        .env("CARGO_HOME", ambient_cargo_home.unwrap_or(project))
+        .env(
+            "CARGO_REGISTRIES_CRATES_IO_INDEX",
+            "sparse+http://127.0.0.1:1/",
+        )
+        .env("NETRC", project.join("unused-netrc"))
+        .current_dir(project)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(request.as_bytes())
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    match expected {
+        Ok(expected) => {
+            assert!(output.status.success(), "{:?}", output);
+            assert!(output.stderr.is_empty());
+            let actual: WorkspaceResult = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(
+                serde_json::to_value(actual).unwrap(),
+                serde_json::to_value(expected).unwrap(),
+            );
+        }
+        Err(expected) => {
+            assert!(!output.status.success());
+            assert!(output.stdout.is_empty());
+            assert!(String::from_utf8(output.stderr)
+                .unwrap()
+                .contains(&expected.to_string()));
+        }
+    }
+}
+
+#[test]
+fn explicit_lockfile_routes_share_path_and_feature_graphs() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    std::fs::create_dir_all(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let cache = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    for (manifest, features, no_default_features) in [
+        (
+            root.join("tests/fixtures/sample-project-features/Cargo.toml"),
+            vec![],
+            false,
+        ),
+        (
+            root.join("tests/fixtures/sample-project-features/Cargo.toml"),
+            vec!["gated-dep"],
+            true,
+        ),
+        (
+            root.join("tests/fixtures/sample-path-dep/Cargo.toml"),
+            vec![],
+            false,
+        ),
+    ] {
+        let request = serde_json::json!({
+            "manifestPath": manifest,
+            "target": target(),
+            "cargoHome": cache.path(),
+            "storeDir": root,
+            "cratesIoIndex": "sparse+http://127.0.0.1:1/",
+            "rootFeatures": features,
+            "noDefaultFeatures": no_default_features,
+        });
+        let plugin = resolve_json(&request.to_string(), ResolverAccess::Plugin).unwrap();
+        let offline = resolve_json(&request.to_string(), ResolverAccess::Offline).unwrap();
+        assert_eq!(
+            serde_json::to_value(plugin).unwrap(),
+            serde_json::to_value(offline).unwrap()
+        );
+        assert_process(&request.to_string(), cache.path(), None);
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoreCase {
+    request: serde_json::Value,
+    expected_error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoreFixtures {
+    ambient_cargo_home: std::path::PathBuf,
+    cases: std::collections::BTreeMap<String, StoreCase>,
+}
+
+#[test]
+#[ignore = "requires the store fixtures provided by the fallback-inputs Nix check"]
+fn explicit_store_inputs_ignore_ambient_configuration() {
+    let fixture_path = std::env::var_os("CARGO_NIX_STORE_CASES").unwrap();
+    let fixtures: StoreFixtures =
+        serde_json::from_slice(&std::fs::read(fixture_path).unwrap()).unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir(project.path().join(".cargo")).unwrap();
+    std::fs::write(
+        project.path().join(".cargo/config.toml"),
+        "invalid TOML fixture",
+    )
+    .unwrap();
+    for (name, mut case) in fixtures.cases {
+        case.request["target"] = serde_json::to_value(target()).unwrap();
+        let request = case.request.to_string();
+        let result = resolve_json(&request, ResolverAccess::Offline);
+        match case.expected_error {
+            None => {
+                assert!(result.is_ok(), "{name}: {result:?}");
             }
-            Err(expected) => {
-                assert!(!output.status.success());
-                assert!(output.stdout.is_empty());
-                assert!(String::from_utf8(output.stderr)
-                    .unwrap()
-                    .contains(&expected.to_string()));
+            Some(expected) => {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains(&expected), "{name}: {error}");
             }
         }
+        assert_process(&request, project.path(), Some(&fixtures.ambient_cargo_home));
     }
 }

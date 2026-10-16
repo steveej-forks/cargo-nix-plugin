@@ -90,9 +90,9 @@ Or use the helper:
 nix run .#generate-metadata -- > metadata.json
 ```
 
-### Plugin-Free Metadata Resolution
+### Plugin-Free Resolution
 
-Set `fallbackMode = "cargo-nix-fallback"` in the library invocation above to resolve explicit metadata without a loaded plugin.
+Set `fallbackMode = "cargo-nix-fallback"` in the library invocation above to resolve without a loaded plugin.
 The default is `"off"`.
 These are the supported values, and a compatible loaded plugin takes precedence in both modes.
 An incompatible plugin or resolver error fails evaluation without switching routes.
@@ -100,7 +100,13 @@ An incompatible plugin or resolver error fails evaluation without switching rout
 The fallback builds [cargo-nix-resolve](nix/cargo-nix-resolve.nix) through nixpkgs and runs the shared Rust resolver with JSON on stdin and stdout.
 This route uses import-from-derivation and fails when `allow-import-from-derivation` is disabled.
 Metadata mode consumes the supplied JSON and Cargo.lock text without using a host Cargo cache or network.
-Standalone lockfile requests are refused until explicit offline registry inputs are supported.
+Lockfile mode requires an explicit, prepared `cargoHome` in the Nix store, including when the host sandbox is disabled.
+It reads cached versions without creating cache files, fetching registry entries, or consulting host Cargo configuration or credentials.
+Use `cratesIoIndex` to select the sparse-index URL of a prepared crates.io mirror.
+The workspace manifests, lockfile and supplied git checkouts must resolve within the configured Nix store.
+Missing cache entries, stale versions and external host paths fail with an input error.
+Direct executable requests supply `storeDir` together with `cargoHome` and the existing lockfile input fields.
+The Nix library supplies `storeDir` from `builtins.storeDir`.
 
 ### Pre-fetching the index cache
 

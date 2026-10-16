@@ -126,6 +126,8 @@
   # Optional: path to CARGO_HOME for registry index lookup in lockfile
   # resolve mode. Defaults to $CARGO_HOME or ~/.cargo.
   cargoHome ? null,
+  # Explicit sparse-index URL, including a prepared crates.io mirror.
+  cratesIoIndex ? null,
   # Optional: pre-fetched git checkouts for `git+` deps, keyed by
   # `"${url}#${rev}"` (url without `git+`/`?query`). Auto-derived from
   # Cargo.lock via builtins.fetchGit when null. Override to supply a
@@ -184,7 +186,11 @@ let
       input:
       let
         resolver = pkgs.pkgsBuildBuild.callPackage ../nix/cargo-nix-resolve.nix { };
-        request = pkgs.pkgsBuildBuild.writeText "cargo-nix-resolver-input.json" (builtins.toJSON input);
+        request = pkgs.pkgsBuildBuild.writeText "cargo-nix-resolver-input.json" (
+          builtins.toJSON (
+            input // lib.optionalAttrs (input ? manifestPath) { storeDir = builtins.storeDir; }
+          )
+        );
         result = pkgs.pkgsBuildBuild.runCommand "cargo-nix-resolver-result.json" { } ''
           ${lib.getExe resolver} < ${request} > "$out"
         '';
@@ -364,6 +370,7 @@ let
           manifestPath = if manifestPath != null then manifestPath else "${src}/Cargo.toml";
         }
         // lib.optionalAttrs (cargoHome != null) { inherit cargoHome; }
+        // lib.optionalAttrs (cratesIoIndex != null) { inherit cratesIoIndex; }
     )
     // lib.optionalAttrs (metadata == null && gitSources' != { }) { gitSources = gitSources'; }
     // lib.optionalAttrs allowExternalPathDeps { inherit allowExternalPathDeps; }
@@ -398,6 +405,7 @@ let
               manifestPath = if manifestPath != null then manifestPath else "${src}/Cargo.toml";
             }
             // lib.optionalAttrs (cargoHome != null) { inherit cargoHome; }
+            // lib.optionalAttrs (cratesIoIndex != null) { inherit cratesIoIndex; }
             // lib.optionalAttrs (gitSources' != { }) { gitSources = gitSources'; }
             // lib.optionalAttrs allowExternalPathDeps { inherit allowExternalPathDeps; }
           )
