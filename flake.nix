@@ -265,6 +265,10 @@
           fallback-metadata = pkgs.writeText "cargo-nix-fallback-metadata.json" (
             builtins.toJSON (import ./tests/fallback-metadata.nix { inherit pkgs; })
           );
+          fallback-lockfile = pkgs.writeText "cargo-nix-fallback-lockfile.json" (
+            builtins.toJSON (import ./tests/fallback-lockfile.nix { inherit pkgs; }).cases
+          );
+          fallback-inputs = import ./tests/fallback-inputs.nix { inherit pkgs; };
           cargo-nix-resolve = self.packages.${pkgs.stdenv.hostPlatform.system}.cargo-nix-resolve;
         }
         // builtins.foldl' (

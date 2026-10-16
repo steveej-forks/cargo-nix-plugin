@@ -57,12 +57,50 @@ pub fn resolve_from_lockfile(
     allow_external_path_deps: bool,
     proc_macro_crates: &[String],
 ) -> Result<WorkspaceResult, String> {
+    resolve_from_lockfile_with_access(
+        workspace_root,
+        cargo_lock,
+        cargo_home,
+        crates_io_index,
+        target,
+        host_target,
+        root_packages,
+        root_features,
+        no_default_features,
+        git_sources,
+        allow_external_path_deps,
+        proc_macro_crates,
+        registry::RegistryAccess::Online,
+    )
+}
+
+/// Resolve through the shared algorithm with explicit registry capabilities.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_from_lockfile_with_access(
+    workspace_root: &Path,
+    cargo_lock: &str,
+    cargo_home: &Path,
+    crates_io_index: &str,
+    target: &TargetDescription,
+    host_target: &TargetDescription,
+    root_packages: Option<&[String]>,
+    root_features: &[String],
+    no_default_features: bool,
+    git_sources: &HashMap<String, PathBuf>,
+    allow_external_path_deps: bool,
+    proc_macro_crates: &[String],
+    registry_access: registry::RegistryAccess<'_>,
+) -> Result<WorkspaceResult, String> {
     // 1. Parse Cargo.lock
     let lock_packages = parse_lock_packages(cargo_lock)?;
     let lockfile_hashes = parse_lockfile(cargo_lock);
 
     // 2. Parse workspace manifests
-    let workspace = parse_workspace(workspace_root)?;
+    let store_dir = match registry_access {
+        registry::RegistryAccess::Online => None,
+        registry::RegistryAccess::Offline { store_dir } => Some(store_dir),
+    };
+    let workspace = parse_workspace(workspace_root, store_dir)?;
 
     // 3. Build package ID shortener: "name" if unique, else "name version".
     let short_id = ShortId::new(&lock_packages);
@@ -99,7 +137,7 @@ pub fn resolve_from_lockfile(
             })
         })
         .collect();
-    registry::prefetch_index(cargo_home, &prefetch_jobs)?;
+    registry::prefetch_index_with_access(cargo_home, &prefetch_jobs, registry_access)?;
 
     // Per-checkout cache of parsed git workspace manifests, so N crates from
     // one git repo (gitoxide: 36) don't re-walk/re-parse N times.
@@ -180,14 +218,19 @@ pub fn resolve_from_lockfile(
             let index_version = index_url
                 .as_deref()
                 .map(|url| {
-                    registry::lookup_version(cargo_home, url, &pkg.name, &pkg.version).map_err(
-                        |e| {
-                            format!(
-                                "failed to look up {} {} in index '{}': {e}",
-                                pkg.name, pkg.version, url
-                            )
-                        },
+                    registry::lookup_version_with_access(
+                        cargo_home,
+                        url,
+                        &pkg.name,
+                        &pkg.version,
+                        registry_access,
                     )
+                    .map_err(|e| {
+                        format!(
+                            "failed to look up {} {} in index '{}': {e}",
+                            pkg.name, pkg.version, url
+                        )
+                    })
                 })
                 .transpose()?;
 
@@ -233,7 +276,7 @@ pub fn resolve_from_lockfile(
                 })?;
                 let checkout = match git_checkouts.entry(checkout_path.clone()) {
                     Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => e.insert(GitCheckout::scan(checkout_path)?),
+                    Entry::Vacant(e) => e.insert(GitCheckout::scan(checkout_path, store_dir)?),
                 };
                 let member = checkout.find(&pkg.name).ok_or_else(|| {
                     format!(
