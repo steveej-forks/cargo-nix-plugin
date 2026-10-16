@@ -74,10 +74,12 @@ let
 in
 resolver.overrideAttrs {
   pname = "cargo-nix-fallback-inputs-test";
-  CARGO_NIX_STORE_CASES = pkgs.writeText "cargo-nix-store-cases.json" (builtins.toJSON {
-    ambientCargoHome = fixtures.cargoHome;
-    inherit cases;
-  });
+  CARGO_NIX_STORE_CASES = pkgs.writeText "cargo-nix-store-cases.json" (
+    builtins.toJSON {
+      ambientCargoHome = fixtures.cargoHome;
+      inherit cases;
+    }
+  );
   cargoTestFlags = [
     "--test"
     "resolver-input"
