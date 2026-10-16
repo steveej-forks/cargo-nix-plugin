@@ -21,6 +21,13 @@ let
     cargoHome
     ;
   emptyCache = pkgs.runCommand "cargo-nix-empty-registry" { } ''mkdir -p "$out"'';
+  mirrorCache = pkgs.runCommand "cargo-nix-mirror-registry" { } ''
+    mkdir -p "$out"
+    cp -r ${cargoHome}/. "$out/"
+    chmod -R u+w "$out"
+    mv "$out"/registry/index/index.crates.io-1949cf8c6b5b557f \
+      "$out"/registry/index/mirror.example-703b4cedab815fb0
+  '';
   gitSources = {
     "file:///fake-git-repo#0000000000000000000000000000000000000000" = "${./fake-git-repo}";
   };
@@ -32,6 +39,12 @@ let
     registry = {
       src = ./sample-project;
       inherit cargoHome;
+    };
+    mirror = {
+      src = ./sample-project;
+      cargoHome = mirrorCache;
+      cratesIoIndex = "sparse+https://mirror.example/index/";
+      clippyAllFeatures = true;
     };
     all-features = {
       src = ./sample-project;
