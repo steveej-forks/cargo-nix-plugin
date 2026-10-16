@@ -1045,6 +1045,13 @@ mod tests {
 
     #[test]
     fn offline_registry_requires_the_exact_cached_version_without_http() {
+        let fixture_mirror = "sparse+https://mirror.example/index/";
+        assert_eq!(
+            tame_index::utils::url_to_local_dir(fixture_mirror, true)
+                .unwrap()
+                .dir_name,
+            "mirror.example-703b4cedab815fb0"
+        );
         let store = tempfile::tempdir().unwrap();
         let home = store.path().join("cargo-home");
         let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -1053,7 +1060,7 @@ mod tests {
         let access = RegistryAccess::Offline {
             store_dir: store.path(),
         };
-        for url in [CRATES_IO_SPARSE_URL, mirror.as_str()] {
+        for url in [CRATES_IO_SPARSE_URL, mirror.as_str(), fixture_mirror] {
             let missing =
                 lookup_version_with_access(&home, url, "serde", "0.1.0", access).unwrap_err();
             assert!(
