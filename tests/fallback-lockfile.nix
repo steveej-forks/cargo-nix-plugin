@@ -22,7 +22,7 @@ let
     ;
   emptyCache = pkgs.runCommand "cargo-nix-empty-registry" { } ''mkdir -p "$out"'';
   gitSources = {
-    "file:///fake-git-repo#0000000000000000000000000000000000000000" = ./fake-git-repo;
+    "file:///fake-git-repo#0000000000000000000000000000000000000000" = "${./fake-git-repo}";
   };
   crossPkgs = import pkgs.path {
     localSystem = pkgs.stdenv.buildPlatform.system;
@@ -77,8 +77,12 @@ let
       fallback = fallbackLib (input // { fallbackMode = "cargo-nix-fallback"; });
       reference = pluginLib input;
       derivations = result: {
-        workspace = lib.mapAttrs (_: member: member.build.drvPath) result.workspaceMembers;
-        clippy = lib.mapAttrs (_: member: member.build.drvPath) result.clippy.workspaceMembers;
+        workspace = lib.mapAttrs (
+          _: member: builtins.unsafeDiscardStringContext member.build.drvPath
+        ) result.workspaceMembers;
+        clippy = lib.mapAttrs (
+          _: member: builtins.unsafeDiscardStringContext member.build.drvPath
+        ) result.clippy.workspaceMembers;
       };
       result = {
         graph = fallback.resolved;
@@ -87,7 +91,7 @@ let
     in
     assert fallback.selectedResolverApiLevel == fallback.apiLevel;
     assert fallback.resolverApiLevel == 0;
-    assert !(builtins.hasContext (builtins.toJSON fallback.resolved));
+    assert !(builtins.hasContext (builtins.toJSON result));
     assert comparePlugin -> result.graph == reference.resolved;
     assert comparePlugin -> result.drvs == derivations reference;
     result;
