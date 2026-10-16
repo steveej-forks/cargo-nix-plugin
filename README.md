@@ -104,6 +104,18 @@ Or use the helper:
 nix run .#generate-metadata -- > metadata.json
 ```
 
+### Plugin-Free Metadata Resolution
+
+Set `fallbackMode = "cargo-nix-fallback"` in the library invocation above to resolve explicit metadata without a loaded plugin.
+The default is `"off"`.
+These are the supported values, and a compatible loaded plugin takes precedence in both modes.
+An incompatible plugin or resolver error fails evaluation without switching routes.
+
+The fallback builds [cargo-nix-resolve](nix/cargo-nix-resolve.nix) through nixpkgs and runs the shared Rust resolver with JSON on stdin and stdout.
+This route uses import-from-derivation and fails when `allow-import-from-derivation` is disabled.
+Metadata mode consumes the supplied JSON and Cargo.lock text without using a host Cargo cache or network.
+Standalone lockfile requests are refused until explicit offline registry inputs are supported.
+
 ### Pre-fetching the index cache
 
 If the machine doing the evaluation can't reach any index, run
