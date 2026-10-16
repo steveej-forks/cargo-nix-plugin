@@ -71,8 +71,16 @@ pub(super) struct ManifestDep {
     pub(super) path: Option<String>,
 }
 
+fn check_store_path(path: &Path, store_dir: Option<&Path>) -> Result<(), String> {
+    if let Some(store_dir) = store_dir {
+        crate::input::validate_store_path(path, store_dir)?;
+    }
+    Ok(())
+}
+
 /// Read and parse a TOML file with a path-contextual error.
-fn read_toml(path: &Path) -> Result<toml::Value, String> {
+fn read_toml(path: &Path, store_dir: Option<&Path>) -> Result<toml::Value, String> {
+    check_store_path(path, store_dir)?;
     let s = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read {}: {e}", path.display()))?;
     toml::from_str(&s).map_err(|e| format!("Failed to parse {}: {e}", path.display()))
@@ -120,11 +128,20 @@ fn parse_workspace_tables(
 /// workspace resolves its `{ workspace = true }` entries against that
 /// workspace, not ours; matches cargo's `find_root`. Empty on no match, so
 /// the caller falls through to "bare dep".
-fn find_workspace_for(dir: &Path) -> (HashMap<String, ManifestDep>, WorkspacePackage) {
+fn find_workspace_for(
+    dir: &Path,
+    store_dir: Option<&Path>,
+) -> Result<(HashMap<String, ManifestDep>, WorkspacePackage), String> {
     let mut probe = Some(dir);
     while let Some(d) = probe {
+        if store_dir.is_some_and(|store| !d.starts_with(store)) {
+            break;
+        }
         let manifest = d.join("Cargo.toml");
-        if let Ok(toml) = read_toml(&manifest) {
+        if manifest.exists() {
+            check_store_path(&manifest, store_dir)?;
+        }
+        if let Ok(toml) = read_toml(&manifest, store_dir) {
             // A `package.workspace = "..."` pointer wins over the upward
             // walk (cargo's find_root short-circuits on it).
             if let Some(ws_ptr) = toml
@@ -133,22 +150,26 @@ fn find_workspace_for(dir: &Path) -> (HashMap<String, ManifestDep>, WorkspacePac
                 .and_then(|v| v.as_str())
             {
                 let ws_root = normalize_path(&d.join(ws_ptr));
-                if let Ok(ws_toml) = read_toml(&ws_root.join("Cargo.toml")) {
-                    return parse_workspace_tables(ws_toml.get("workspace"), &ws_root);
+                check_store_path(&ws_root.join("Cargo.toml"), store_dir)?;
+                if let Ok(ws_toml) = read_toml(&ws_root.join("Cargo.toml"), store_dir) {
+                    return Ok(parse_workspace_tables(ws_toml.get("workspace"), &ws_root));
                 }
             }
             if let Some(ws) = toml.get("workspace") {
-                return parse_workspace_tables(Some(ws), d);
+                return Ok(parse_workspace_tables(Some(ws), d));
             }
         }
         probe = d.parent();
     }
-    (HashMap::new(), WorkspacePackage::default())
+    Ok((HashMap::new(), WorkspacePackage::default()))
 }
 
 /// Parse the workspace root Cargo.toml and all member Cargo.toml files.
-pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest, String> {
-    let root_toml = read_toml(&workspace_root.join("Cargo.toml"))?;
+pub(super) fn parse_workspace(
+    workspace_root: &Path,
+    store_dir: Option<&Path>,
+) -> Result<WorkspaceManifest, String> {
+    let root_toml = read_toml(&workspace_root.join("Cargo.toml"), store_dir)?;
 
     let mut members = Vec::new();
     let mut root_package = None;
@@ -188,7 +209,7 @@ pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest
         .flatten()
         .filter_map(|v| v.as_str())
     {
-        for member_dir in expand_glob(workspace_root, glob_str) {
+        for member_dir in expand_glob(workspace_root, glob_str, store_dir)? {
             if is_excluded(&member_dir) {
                 continue;
             }
@@ -196,7 +217,7 @@ pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest
             if !member_manifest.exists() {
                 continue;
             }
-            let member_toml = read_toml(&member_manifest)?;
+            let member_toml = read_toml(&member_manifest, store_dir)?;
             let Some(pkg) = member_toml.get("package") else {
                 continue;
             };
@@ -239,6 +260,7 @@ pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest
         // removePrefix. The out-of-tree check canonicalizes separately.
         let dir = normalize_path(&referrer_dir.join(&rel));
         let manifest = dir.join("Cargo.toml");
+        check_store_path(&manifest, store_dir)?;
         // Missing manifest: leave for the main loop to error if referenced.
         let Ok(toml_str) = std::fs::read_to_string(&manifest) else {
             continue;
@@ -256,7 +278,7 @@ pub(super) fn parse_workspace(workspace_root: &Path) -> Result<WorkspaceManifest
         let (dep_ws_deps, dep_ws_pkg) = if dep_canon.starts_with(workspace_root) {
             (workspace_deps.clone(), ws_pkg.clone())
         } else {
-            find_workspace_for(&dir)
+            find_workspace_for(&dir, store_dir)?
         };
         let m = parse_member_manifest(&toml, pkg, &dir, &dep_ws_deps, &dep_ws_pkg)?;
         if member_names.contains(m.name.as_str()) || path_deps.contains_key(&m.name) {
@@ -632,8 +654,8 @@ pub(super) struct GitCheckout {
 }
 
 impl GitCheckout {
-    pub(super) fn scan(root: &Path) -> Result<Self, String> {
-        let root_toml = read_toml(&root.join("Cargo.toml"))
+    pub(super) fn scan(root: &Path, store_dir: Option<&Path>) -> Result<Self, String> {
+        let root_toml = read_toml(&root.join("Cargo.toml"), store_dir)
             .map_err(|e| format!("git checkout {}: {e}", root.display()))?;
         let workspace_table = root_toml.get("workspace");
         let (workspace_deps, ws_pkg) = parse_workspace_tables(workspace_table, root);
@@ -659,8 +681,9 @@ impl GitCheckout {
             .flatten()
             .filter_map(|v| v.as_str())
         {
-            for member_dir in expand_glob(root, glob_str) {
+            for member_dir in expand_glob(root, glob_str, store_dir)? {
                 let manifest = member_dir.join("Cargo.toml");
+                check_store_path(&manifest, store_dir)?;
                 let Ok(s) = std::fs::read_to_string(&manifest) else {
                     continue;
                 };
@@ -709,7 +732,11 @@ fn normalize_path(p: &Path) -> PathBuf {
 /// and recursive `crates/**`. `?`/`[..]` are treated as literals: rare,
 /// and the `Cargo.toml` filter makes a false negative harmless. `/` and
 /// `\` both separate components so Windows-style patterns parse.
-fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
+fn expand_glob(
+    base: &Path,
+    pattern: &str,
+    store_dir: Option<&Path>,
+) -> Result<Vec<PathBuf>, String> {
     fn matches(pat: &str, name: &str) -> bool {
         if !pat.contains('*') {
             return pat == name;
@@ -740,7 +767,16 @@ fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
             .map(|e| e.path())
     }
 
-    fn walk(dir: &Path, segs: &[&str], out: &mut Vec<PathBuf>) {
+    fn walk(
+        dir: &Path,
+        segs: &[&str],
+        out: &mut Vec<PathBuf>,
+        store_dir: Option<&Path>,
+    ) -> Result<(), String> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        check_store_path(dir, store_dir)?;
         match segs {
             [] => {
                 if dir.join("Cargo.toml").exists() {
@@ -748,9 +784,9 @@ fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
                 }
             }
             ["**", rest @ ..] => {
-                walk(dir, rest, out); // `**` matches zero segments
+                walk(dir, rest, out, store_dir)?; // `**` matches zero segments
                 for sub in subdirs(dir) {
-                    walk(&sub, segs, out); // keep `**` consuming
+                    walk(&sub, segs, out, store_dir)?; // keep `**` consuming
                 }
             }
             [seg, rest @ ..] if seg.contains('*') => {
@@ -760,12 +796,13 @@ fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
                         .and_then(|n| n.to_str())
                         .is_some_and(|n| matches(seg, n))
                     {
-                        walk(&sub, rest, out);
+                        walk(&sub, rest, out, store_dir)?;
                     }
                 }
             }
-            [seg, rest @ ..] => walk(&dir.join(seg), rest, out),
+            [seg, rest @ ..] => walk(&dir.join(seg), rest, out, store_dir)?,
         }
+        Ok(())
     }
 
     let segs: Vec<&str> = pattern
@@ -773,15 +810,55 @@ fn expand_glob(base: &Path, pattern: &str) -> Vec<PathBuf> {
         .filter(|s| !s.is_empty())
         .collect();
     let mut out = Vec::new();
-    walk(base, &segs, &mut out);
+    walk(base, &segs, &mut out, store_dir)?;
     out.sort();
     out.dedup();
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn offline_manifest_reads_refuse_external_paths_before_parsing() {
+        let project = tempfile::tempdir().unwrap();
+        let store = project.path().join("store");
+        let workspace = store.join("workspace");
+        let outside = project.path().join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("Cargo.toml"), "invalid TOML fixture").unwrap();
+        let fixture: toml::Value = toml::from_str(include_str!(
+            "../../tests/fixtures/sample-project-features/Cargo.toml"
+        ))
+        .unwrap();
+        for (workspace_member, git_checkout) in [(false, false), (true, false), (true, true)] {
+            let mut manifest = fixture.clone();
+            if workspace_member {
+                manifest.as_table_mut().unwrap().insert(
+                    "workspace".into(),
+                    toml::Value::try_from(serde_json::json!({ "members": ["../../outside"] }))
+                        .unwrap(),
+                );
+            } else {
+                manifest["dependencies"]["gated-dep-marker"]["path"] =
+                    toml::Value::String("../../outside".into());
+            }
+            std::fs::write(
+                workspace.join("Cargo.toml"),
+                toml::to_string(&manifest).unwrap(),
+            )
+            .unwrap();
+            let error = if git_checkout {
+                GitCheckout::scan(&workspace, Some(&store)).err().unwrap()
+            } else {
+                parse_workspace(&workspace, Some(&store)).err().unwrap()
+            };
+            assert!(error.contains("outside storeDir"), "{error}");
+            assert!(!error.contains("Failed to parse"), "{error}");
+        }
+    }
 
     #[test]
     fn expand_glob_literal() {
@@ -790,7 +867,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&member);
         std::fs::write(member.join("Cargo.toml"), "[package]\nname = \"foo\"\n").ok();
 
-        let result = expand_glob(&tmp, "foo");
+        let result = expand_glob(&tmp, "foo", None).unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0], member);
 
@@ -835,7 +912,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let ws = parse_workspace(dir).unwrap();
+        let ws = parse_workspace(dir, None).unwrap();
         let root = ws.root_package.expect("root package");
         let mut got: Vec<(String, String, bool)> = root
             .test_targets
@@ -867,7 +944,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let ws = parse_workspace(dir).unwrap();
+        let ws = parse_workspace(dir, None).unwrap();
         let names: Vec<String> = ws
             .root_package
             .unwrap()
@@ -906,7 +983,7 @@ mod tests {
             "#,
         )
         .unwrap();
-        let ws = parse_workspace(tmp.path()).unwrap();
+        let ws = parse_workspace(tmp.path(), None).unwrap();
         let names: Vec<&str> = ws.members.iter().map(|m| m.name.as_str()).collect();
         assert!(names.contains(&"a"), "members = {names:?}");
         assert!(names.contains(&"b"), "members = {names:?}");
@@ -948,7 +1025,7 @@ mod tests {
             "vendor/vendored",
             "[package]\nname = \"vendored\"\nversion = \"0.1.0\"\n",
         );
-        let ws = parse_workspace(tmp.path()).unwrap();
+        let ws = parse_workspace(tmp.path(), None).unwrap();
         assert!(
             ws.path_deps.contains_key("vendored"),
             "inherited path dep must be discoverable; path_deps = {:?}",
@@ -970,12 +1047,12 @@ mod tests {
         let foo_a = mk("crates/foo-a");
         let foo_b = mk("crates/foo-b");
         let _bar = mk("crates/bar"); // must NOT match `foo-*`
-        let mut got = expand_glob(tmp.path(), "crates/foo-*");
+        let mut got = expand_glob(tmp.path(), "crates/foo-*", None).unwrap();
         got.sort();
         assert_eq!(got, vec![foo_a.clone(), foo_b.clone()]);
 
         let nested = mk("crates/nested/deep");
-        let mut got = expand_glob(tmp.path(), "crates/**");
+        let mut got = expand_glob(tmp.path(), "crates/**", None).unwrap();
         got.sort();
         assert!(
             got.contains(&foo_a) && got.contains(&foo_b) && got.contains(&nested),

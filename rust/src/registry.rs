@@ -41,6 +41,15 @@ pub const CRATES_IO_SPARSE_URL: &str = "sparse+https://index.crates.io/";
 /// already redirects `cargo` redirects us too.
 pub const CRATES_IO_INDEX_ENV: &str = "CARGO_REGISTRIES_CRATES_IO_INDEX";
 
+/// Registry capabilities available to a resolver invocation.
+#[derive(Clone, Copy)]
+pub(crate) enum RegistryAccess<'a> {
+    /// Read the cache and fetch missing versions using the plugin's defaults.
+    Online,
+    /// Read existing cache entries without creating files or using HTTP.
+    Offline { store_dir: &'a Path },
+}
+
 /// Decide which sparse index URL to use for crates.io packages.
 ///
 /// Precedence (first match wins):
@@ -156,6 +165,42 @@ pub fn lookup_version(
     name: &str,
     version: &str,
 ) -> Result<IndexVersion, String> {
+    lookup_version_with_access(cargo_home, url, name, version, RegistryAccess::Online)
+}
+
+/// Look up a pinned version, refusing missing offline inputs before any fetch.
+pub(crate) fn lookup_version_with_access(
+    cargo_home: &Path,
+    url: &str,
+    name: &str,
+    version: &str,
+    access: RegistryAccess<'_>,
+) -> Result<IndexVersion, String> {
+    if let RegistryAccess::Offline { store_dir } = access {
+        let krate_name =
+            KrateName::crates_io(name).map_err(|e| format!("invalid crate name '{name}': {e}"))?;
+        if let Some(index_dir) = find_index_dir(cargo_home, url) {
+            crate::input::validate_store_path(
+                &index_dir
+                    .join(".cache")
+                    .join(krate_name.relative_path(None)),
+                store_dir,
+            )
+            .map_err(|error| {
+                format!(
+                    "missing offline registry input: {name} {version} in index '{url}': {error}"
+                )
+            })?;
+        }
+        return cached_in_existing_dir(cargo_home, url, krate_name)
+            .and_then(|krate| find_version(&krate, version).cloned())
+            .ok_or_else(|| {
+                format!(
+                    "missing offline registry input: {name} {version} in index '{url}' under {}",
+                    cargo_home.display()
+                )
+            });
+    }
     let krate = lookup_crate_inner(cargo_home, url, name, |k| {
         find_version(k, version).is_some()
     })?;
@@ -923,6 +968,23 @@ pub fn prefetch_index(cargo_home: &Path, jobs: &[PrefetchJob]) -> Result<(), Str
     Ok(())
 }
 
+/// Validate the complete offline cache or use the existing online prefetch.
+pub(crate) fn prefetch_index_with_access(
+    cargo_home: &Path,
+    jobs: &[PrefetchJob],
+    access: RegistryAccess<'_>,
+) -> Result<(), String> {
+    match access {
+        RegistryAccess::Online => prefetch_index(cargo_home, jobs),
+        RegistryAccess::Offline { .. } => {
+            for job in jobs {
+                lookup_version_with_access(cargo_home, &job.url, &job.name, &job.version, access)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Is this `(crate, version)` already in the local tame-index cache?
 ///
 /// Read-only: probes existing index dirs via [`cached_in_existing_dir`]
@@ -981,13 +1043,59 @@ pub fn features_for_version(version: &IndexVersion) -> HashMap<String, Vec<Strin
 mod tests {
     use super::*;
 
-    fn cargo_home() -> std::path::PathBuf {
-        std::path::PathBuf::from(std::env::var("CARGO_HOME").unwrap_or_else(|_| {
-            format!(
-                "{}/.cargo",
-                std::env::var("HOME").unwrap_or_else(|_| "/root".to_string())
+    #[test]
+    fn offline_registry_requires_the_exact_cached_version_without_http() {
+        let store = tempfile::tempdir().unwrap();
+        let home = store.path().join("cargo-home");
+        let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mirror = format!("sparse+http://{}/", listener.local_addr().unwrap());
+        let access = RegistryAccess::Offline {
+            store_dir: store.path(),
+        };
+        for url in [CRATES_IO_SPARSE_URL, mirror.as_str()] {
+            let missing =
+                lookup_version_with_access(&home, url, "serde", "0.1.0", access).unwrap_err();
+            assert!(
+                missing.contains("missing offline registry input"),
+                "{missing}"
+            );
+            assert!(!home.exists());
+            let index = index_for_url(&home, url).unwrap();
+            write_cache_atomic(
+                &index,
+                KrateName::crates_io("serde").unwrap(),
+                br#"{"name":"serde","vers":"0.1.0","deps":[],"features":{"default":[],"derive":[]},"cksum":"0000000000000000000000000000000000000000000000000000000000000000","yanked":false}"#,
+                "etag: fixture",
+            ).unwrap();
+            let cached = lookup_version_with_access(&home, url, "serde", "0.1.0", access).unwrap();
+            assert_eq!(cached.version, "0.1.0");
+            let features = features_for_version(&cached);
+            assert!(features.contains_key("default"));
+            assert!(features.contains_key("derive"));
+            assert!(lookup_version_with_access(
+                &home,
+                url,
+                "this-crate-definitely-does-not-exist-xyz-123",
+                "0.1.0",
+                access
             )
-        }))
+            .is_err());
+            let stale =
+                lookup_version_with_access(&home, url, "serde", "1.0.0", access).unwrap_err();
+            assert!(stale.contains("missing offline registry input"), "{stale}");
+            let jobs = [PrefetchJob {
+                url: url.into(),
+                name: "serde".into(),
+                version: cached.version.to_string(),
+            }];
+            prefetch_index_with_access(&home, &jobs, access).unwrap();
+            std::fs::remove_dir_all(&home).unwrap();
+        }
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
     }
 
     /// The TLS path itself and the SSL_CERT_FILE sentinel handling are
@@ -1004,41 +1112,6 @@ mod tests {
         })
         .unwrap_err();
         assert!(err.contains("/nonexistent/cainfo.pem"), "{err}");
-    }
-
-    #[test]
-    fn lookup_serde_from_cache() {
-        let home = cargo_home();
-        let krate = lookup_crate(&home, "sparse+https://index.crates.io/", "serde");
-        let Ok(krate) = krate else {
-            eprintln!("skipping: {}", krate.unwrap_err());
-            return;
-        };
-
-        assert!(!krate.versions.is_empty());
-        let v = find_version(&krate, "1.0.228");
-        assert!(v.is_some(), "serde 1.0.228 not found in index");
-        let v = v.unwrap();
-        let features = features_for_version(v);
-        assert!(
-            features.contains_key("default"),
-            "serde should have 'default' feature"
-        );
-        assert!(
-            features.contains_key("derive"),
-            "serde should have 'derive' feature"
-        );
-    }
-
-    #[test]
-    fn lookup_nonexistent_crate() {
-        let home = cargo_home();
-        let result = lookup_crate(
-            &home,
-            "sparse+https://index.crates.io/",
-            "this-crate-definitely-does-not-exist-xyz-123",
-        );
-        assert!(result.is_err());
     }
 
     #[test]
