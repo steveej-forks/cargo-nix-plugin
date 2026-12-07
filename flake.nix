@@ -205,6 +205,7 @@
           default = defaultPlugin;
           cargo-nix-plugin = defaultPlugin;
           cargo-nix-prefetch = pkgs.callPackage ./nix/cargo-nix-prefetch.nix { };
+          cargo-nix-resolve = pkgs.callPackage ./nix/cargo-nix-resolve.nix { };
           # Optional: helper for generating metadata JSON explicitly.
           # Not needed when using the automatic subprocess mode (just pass src).
           # Useful for offline/pure evaluation workflows.
@@ -257,7 +258,20 @@
       # simply won't be assigned them.
       checks = forAllSystems (
         pkgs:
-        builtins.foldl' (
+        {
+          fallback-mode = pkgs.writeText "cargo-nix-fallback-mode.json" (
+            builtins.toJSON (import ./tests/fallback-mode.nix { inherit pkgs; })
+          );
+          fallback-metadata = pkgs.writeText "cargo-nix-fallback-metadata.json" (
+            builtins.toJSON (import ./tests/fallback-metadata.nix { inherit pkgs; })
+          );
+          fallback-lockfile = pkgs.writeText "cargo-nix-fallback-lockfile.json" (
+            builtins.toJSON (import ./tests/fallback-lockfile.nix { inherit pkgs; }).cases
+          );
+          fallback-inputs = import ./tests/fallback-inputs.nix { inherit pkgs; };
+          cargo-nix-resolve = self.packages.${pkgs.stdenv.hostPlatform.system}.cargo-nix-resolve;
+        }
+        // builtins.foldl' (
           acc: ver:
           let
             cfg = nixVersions.${ver};

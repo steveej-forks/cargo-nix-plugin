@@ -41,6 +41,7 @@
   pkgs ? import <nixpkgs> { },
   lib ? pkgs.lib,
   stdenv ? pkgs.stdenv,
+  fallbackMode ? "off",
   # Optional: output of `cargo metadata --format-version 1 --locked`
   # When provided, uses the explicit metadata JSON instead of lockfile resolve.
   metadata ? null,
@@ -128,6 +129,8 @@
   # Optional: path to CARGO_HOME for registry index lookup in lockfile
   # resolve mode. Defaults to $CARGO_HOME or ~/.cargo.
   cargoHome ? null,
+  # Explicit sparse-index URL, including a prepared crates.io mirror.
+  cratesIoIndex ? null,
   # Optional: pre-fetched git checkouts for `git+` deps, keyed by
   # `"${url}#${rev}"` (url without `git+`/`?query`). Auto-derived from
   # Cargo.lock via builtins.fetchGit when null. Override to supply a
@@ -145,6 +148,13 @@
   procMacroCrates ? [ ],
 }:
 
+assert lib.assertMsg (
+  builtins.isString fallbackMode
+  && builtins.elem fallbackMode [
+    "off"
+    "cargo-nix-fallback"
+  ]
+) "cargo-nix-plugin: fallbackMode must be one of: off, cargo-nix-fallback";
 let
   # Contract version between this wrapper and the Rust resolver (input
   # attrset + WorkspaceResult). Must match API_LEVEL in
@@ -167,6 +177,31 @@ let
         than the lib/ you are evaluating. Rebuild/reload the plugin
         against this checkout.
       '';
+
+  resolveWorkspace =
+    if builtins ? resolveCargoWorkspace then
+      apiLevelGuard builtins.resolveCargoWorkspace
+    else if fallbackMode == "off" then
+      throw "cargo-nix-plugin: builtins.resolveCargoWorkspace is missing; load the plugin or set fallbackMode = cargo-nix-fallback"
+    else
+      input:
+      let
+        resolver = pkgs.pkgsBuildBuild.callPackage ../nix/cargo-nix-resolve.nix { };
+        request = pkgs.pkgsBuildBuild.writeText "cargo-nix-resolver-input.json" (
+          builtins.toJSON (
+            input // lib.optionalAttrs (input ? manifestPath) { storeDir = builtins.storeDir; }
+          )
+        );
+        result = pkgs.pkgsBuildBuild.runCommand "cargo-nix-resolver-result.json" { } ''
+          ${lib.getExe resolver} < ${request} > "$out"
+        '';
+        # JSON content owns the graph; the IFD output must not become a crate input.
+        decoded = builtins.fromJSON (builtins.unsafeDiscardStringContext (builtins.readFile result));
+      in
+      if decoded.apiLevel == apiLevel then
+        decoded
+      else
+        throw "cargo-nix-plugin: executable resolver API level mismatch";
 
   # Build the target description from stdenv if not provided
   defaultTarget = makeDefaultTarget stdenv.hostPlatform;
@@ -322,8 +357,7 @@ let
     else
       cratePkgs: _isHost: defaultBuildRustCrateForPkgs cratePkgs;
 
-  # Call the plugin builtin — auto-detect mode based on metadata presence
-  resolvedRaw = apiLevelGuard builtins.resolveCargoWorkspace (
+  resolvedRaw = resolveWorkspace (
     {
       target = resolvedTarget;
       inherit hostTarget;
@@ -344,8 +378,9 @@ let
           manifestPath = if manifestPath != null then manifestPath else "${src}/Cargo.toml";
         }
         // lib.optionalAttrs (cargoHome != null) { inherit cargoHome; }
+        // lib.optionalAttrs (cratesIoIndex != null) { inherit cratesIoIndex; }
     )
-    // lib.optionalAttrs (gitSources' != { }) { gitSources = gitSources'; }
+    // lib.optionalAttrs (metadata == null && gitSources' != { }) { gitSources = gitSources'; }
     // lib.optionalAttrs allowExternalPathDeps { inherit allowExternalPathDeps; }
   );
 
@@ -412,7 +447,7 @@ let
           (omit `metadata`).
         ''
         (
-          apiLevelGuard builtins.resolveCargoWorkspace (
+          resolveWorkspace (
             {
               target = resolvedTarget;
               inherit hostTarget;
@@ -422,6 +457,7 @@ let
               manifestPath = if manifestPath != null then manifestPath else "${src}/Cargo.toml";
             }
             // lib.optionalAttrs (cargoHome != null) { inherit cargoHome; }
+            // lib.optionalAttrs (cratesIoIndex != null) { inherit cratesIoIndex; }
             // lib.optionalAttrs (gitSources' != { }) { gitSources = gitSources'; }
             // lib.optionalAttrs allowExternalPathDeps { inherit allowExternalPathDeps; }
           )
@@ -1010,5 +1046,7 @@ in
   # Expose internals for debugging
   inherit resolved;
   inherit builtCrates;
+  # resolverApiLevel observes the loaded plugin, including when fallback is selected.
   inherit apiLevel resolverApiLevel;
+  selectedResolverApiLevel = resolved.apiLevel;
 }

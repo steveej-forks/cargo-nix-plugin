@@ -16,7 +16,9 @@
 }:
 
 let
-  cargoNixPrefetch = pkgs.callPackage ../nix/cargo-nix-prefetch.nix { };
+  cargoNixPrefetch = (pkgs.callPackage ../nix/cargo-nix-prefetch.nix { }).overrideAttrs {
+    src = (pkgs.callPackage ../nix/cargo-nix-resolve.nix { }).src;
+  };
 
   # Build a CARGO_HOME by dogfooding `cargo-nix-prefetch` against the
   # checked-in fixture served over loopback. This is the exact workflow
@@ -65,6 +67,7 @@ let
 in
 pkgs.runCommand "cargo-nix-plugin-offline-build-test"
   {
+    passthru = { inherit cargoHome; };
     nativeBuildInputs = [
       nix
       pkgs.jq
