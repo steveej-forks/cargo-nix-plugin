@@ -405,6 +405,7 @@ let
               inherit (target) name;
               path = lib.removePrefix "${manifestDir}/" target.src_path;
               requiredFeatures = target."required-features" or [ ];
+              inherit (target) test;
             }) (builtins.filter (target: builtins.elem "example" target.kind) package.targets);
       in
       lib.mapAttrs' (
@@ -846,7 +847,10 @@ in
       // lib.optionalAttrs hasLibrary {
         inherit reusableRootLib;
       };
-      testsDrv = build.override { buildTests = true; };
+      testsDrv = build.override {
+        buildTests = true;
+        crateExample = lib.filter (example: example.test or false) (crateInfo.crateExample or [ ]);
+      };
       mkExecutableTarget =
         kind: target:
         let
@@ -928,7 +932,7 @@ in
           export CARGO_TARGET_TMPDIR="$(mktemp -d)"
           export RUST_BACKTRACE=''${RUST_BACKTRACE-1}
           shopt -s nullglob
-          for t in ${testsDrv}/tests/*; do
+          for t in ${testsDrv}/tests/* ${testsDrv}/test-examples/*; do
             echo "── running $(basename "$t")"
             "$t"
           done
