@@ -1,0 +1,25 @@
+[package]
+name = "profile-root"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+resolver = "2"
+members = ["member"]
+exclude = ["dep"]
+[dependencies]
+profile-member = { path = "member" }
+profile-dep = { path = "dep" }
+[profile.dev]
+incremental = false
+[profile.dev.package."*"]
+opt-level = 1
+[profile.fast-dev]
+inherits = "dev"
+codegen-units = 256
+debug = 0
+incremental = true
+lto = false
+opt-level = 0
+panic = "unwind"
+[profile.fast-dev.package.profile-member]
+debug-assertions = false
