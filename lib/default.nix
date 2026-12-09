@@ -48,6 +48,8 @@
   cargoLock ? null,
   # Required: workspace source root (used for buildRustCrate src)
   src ? null,
+  # Opt in to a development profile from the workspace manifest (metadata required).
+  cargoProfile ? null,
   # Optional: features to enable on workspace members. Either bare
   # ("feat", enabled on every member that defines it) or package-scoped
   # ("member/feat", enabled on that member only — same as
@@ -449,6 +451,20 @@ let
         workspace_member = null;
       };
 
+  profileFor = import ./cargo-dev-profile.nix {
+    inherit lib;
+    name = cargoProfile;
+    manifest = builtins.fromTOML (builtins.readFile (src + "/Cargo.toml"));
+  };
+  workspaceManifestPaths =
+    if metadata == null then
+      throw "cargoProfile requires explicit Cargo metadata"
+    else
+      let
+        cargo = builtins.fromJSON metadata;
+      in
+      map (p: p.manifest_path) (lib.filter (p: lib.elem p.id cargo.workspace_members) cargo.packages);
+
   # Build a crate using buildRustCrate
   # Memoization via the `self` pattern (builtByPackageId)
   mkBuiltByPackageIdByPkgs =
@@ -465,7 +481,7 @@ let
       mkCrates =
         libOnly:
         lib.mapAttrs (
-          packageId: _: buildCrate resolved' libOnly self cratePkgs buildRustCrate packageId
+          packageId: _: buildCrate resolved' libOnly self cratePkgs isHost buildRustCrate packageId
         ) resolved'.crates;
 
       self = {
@@ -487,7 +503,7 @@ let
     self;
 
   buildCrate =
-    resolved': libOnly: self: cratePkgs: buildRustCrate: packageId:
+    resolved': libOnly: self: cratePkgs: isHost: buildRustCrate: packageId:
     let
       crateInfo = resolved'.crates.${packageId};
 
@@ -561,6 +577,15 @@ let
           ;
         features = crateInfo.resolvedDefaultFeatures or [ ];
         procMacro = (crateInfo.procMacro or false) || lib.elem crateInfo.crateName procMacroCrates;
+      }
+      // lib.optionalAttrs (cargoProfile != null) {
+        cargoProfiles = profileFor {
+          package = crateInfo.crateName;
+          isWorkspaceMember =
+            crateInfo.source.type or null == "local"
+            && lib.elem "${crateInfo.source.path}/Cargo.toml" workspaceManifestPaths;
+          isBuildDependency = isHost;
+        };
       }
       # Only ever pass crateBin to *suppress* bins on the lib-only variant.
       # Never forward crateInfo.crateBin: that is only the explicit [[bin]]
@@ -695,7 +720,7 @@ let
             isWorkspaceMember = lib.elem packageId workspaceMemberIds;
           in
           if isWorkspaceMember then
-            buildCrate resolved' false self cratePkgs clippyBuildRustCrate packageId
+            buildCrate resolved' false self cratePkgs isHost clippyBuildRustCrate packageId
           else
             normalBuilt.cratesLibOnly.${packageId}
         ) resolved'.crates;

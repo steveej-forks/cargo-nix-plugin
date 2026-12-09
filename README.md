@@ -203,6 +203,14 @@ plugin-files = /path/to/cargo-nix-plugin/lib/nix/plugins
 }
 ```
 
+## Cargo Development Profiles
+
+With explicit Cargo metadata, set `cargoProfile = "fast-dev"` to select a development profile from the workspace `Cargo.toml` for the entire build graph.
+The adapter accepts profiles derived from `dev`, including build overrides, exact package names, and the `*` override for non-workspace dependencies.
+It supports optimization, numeric or boolean debug levels, codegen units, debug assertions, and overflow checks; use `lto = false` and `panic = "unwind"`.
+Incremental compilation stays off: Nix caches immutable crate outputs instead of a mutable Cargo target directory.
+Unsupported settings fail evaluation rather than falling back to a release build.
+
 ## Clippy
 
 The wrapper provides cached clippy checks via `cargoNix.clippy`. Dependencies
