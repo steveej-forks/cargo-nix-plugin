@@ -78,7 +78,9 @@ let
         else
           null;
       libTargets = lib.optional (libPath != null) (
-        target "lib" libCrateTypes (info.libName or (underscore name)) libPath { doctest = true; }
+        target (if info.procMacro then "proc-macro" else "lib") libCrateTypes (info.libName
+          or (underscore name)
+        ) libPath { doctest = !info.procMacro; }
       );
 
       explicitBins = map (b: target "bin" [ "bin" ] b.name b.path { }) info.crateBin;
@@ -110,6 +112,9 @@ let
         ++ binDirTargets
         ++ explicitBins;
 
+      exampleTargets = map (t: target "example" [ "bin" ] t.name t.path { test = t.test or false; }) (
+        info.crateExample or [ ]
+      );
       testTargets = map (t: target "test" [ "bin" ] t.name t.path { doc = false; }) info.testTargets;
     in
     {
@@ -124,7 +129,7 @@ let
         # Empty: guppy validates feature values that name dependencies
         # (`dep:foo`, `foo/bar`) against `dependencies`, which is empty.
         features = { };
-        targets = libTargets ++ binTargets ++ testTargets;
+        targets = libTargets ++ binTargets ++ exampleTargets ++ testTargets;
         manifest_path = "${fakeDir}/Cargo.toml";
         links = info.links or null;
       };

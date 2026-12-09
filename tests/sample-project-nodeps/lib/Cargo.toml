@@ -2,3 +2,12 @@
 name = "nodeps-lib"
 version = "0.1.0"
 edition = "2021"
+
+[[example]]
+name = "explicit-test"
+test = true
+
+[[bin]]
+name = "helper"
+path = "src/helper.rs"
+test = false

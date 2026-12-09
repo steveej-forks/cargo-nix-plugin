@@ -150,6 +150,8 @@ pub struct ExampleTarget {
     pub path: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required_features: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub test: bool,
 }
 
 /// Normalize package name: replace hyphens with underscores (as cargo does).
@@ -194,6 +196,7 @@ fn resolve_example_targets(pkg: &Package) -> Vec<ExampleTarget> {
             name: target.name.clone(),
             path: relative_src_path(&target.src_path, &pkg.manifest_path),
             required_features: target.required_features.clone(),
+            test: target.test,
         })
         .collect()
 }
@@ -879,7 +882,7 @@ mod tests {
                     "required-features": ["demo"],
                     "doc": false,
                     "doctest": false,
-                    "test": false
+                    "test": true
                 }
             ],
             "features": {
@@ -910,6 +913,7 @@ mod tests {
                 name: "fixture-example".into(),
                 path: "examples/demo.rs".into(),
                 required_features: vec!["demo".into()],
+                test: true,
             }]
         );
     }
