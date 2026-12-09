@@ -11,3 +11,10 @@ test = true
 name = "helper"
 path = "src/helper.rs"
 test = false
+
+[features]
+gated-test = []
+
+[[test]]
+name = "feature-gated"
+required-features = ["gated-test"]
