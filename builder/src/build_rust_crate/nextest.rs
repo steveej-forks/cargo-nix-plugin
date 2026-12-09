@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
-use super::build::{resolve_bins, resolve_tests};
+use super::build::{bin_has_test, resolve_bins, resolve_tests, test_examples};
 use super::config::BuildConfig;
 
 /// Must match `fakeRoot` in lib/nextest.nix.
@@ -98,6 +98,7 @@ struct RustBinary {
 pub fn write_binaries_metadata(
     config: &BuildConfig,
     tests_dir: &str,
+    examples_dir: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let pkg = &config.crate_name;
     let member = config.workspace_member.as_deref().unwrap_or(".");
@@ -111,9 +112,21 @@ pub fn write_binaries_metadata(
     // (binary-id, target name, filename, kind)
     let mut targets: Vec<(String, String, String, &'static str)> = Vec::new();
     let lib_test = format!("{}-{}", config.lib_name_normalized(), config.metadata);
-    targets.push((pkg.clone(), config.lib_name_normalized(), lib_test, "lib"));
+    let lib_kind = if config.crate_type.iter().any(|ty| ty == "proc-macro") {
+        "proc-macro"
+    } else {
+        "lib"
+    };
+    targets.push((
+        pkg.clone(),
+        config.lib_name_normalized(),
+        lib_test,
+        lib_kind,
+    ));
     for (name, _) in resolve_bins(config) {
-        targets.push((format!("{pkg}::bin/{name}"), name.clone(), name, "bin"));
+        if bin_has_test(config, &name) {
+            targets.push((format!("{pkg}::bin/{name}"), name.clone(), name, "bin"));
+        }
     }
     for (name, _, harness) in resolve_tests(config) {
         if harness {
@@ -121,7 +134,7 @@ pub fn write_binaries_metadata(
         }
     }
 
-    let rust_binaries = targets
+    let mut rust_binaries: BTreeMap<_, _> = targets
         .into_iter()
         .filter(|(_, _, file, _)| Path::new(tests_dir).join(file).is_file())
         .map(|(id, name, file, kind)| {
@@ -133,11 +146,35 @@ pub fn write_binaries_metadata(
                     package_id: package_id.clone(),
                     kind,
                     binary_path: format!("{tests_dir}/{file}"),
-                    build_platform: "target",
+                    build_platform: if kind == "proc-macro" {
+                        "host"
+                    } else {
+                        "target"
+                    },
                 },
             )
         })
         .collect();
+
+    for example in test_examples(config).filter(|example| !example.no_harness) {
+        let name = &example.name;
+        let id = format!("{pkg}::example/{name}");
+        let binary_path = format!("{examples_dir}/{name}");
+        if !Path::new(&binary_path).is_file() {
+            return Err(format!("missing example test binary: {binary_path}").into());
+        }
+        rust_binaries.insert(
+            id.clone(),
+            RustBinary {
+                binary_id: id,
+                binary_name: name.clone(),
+                package_id: package_id.clone(),
+                kind: "example",
+                binary_path,
+                build_platform: "target",
+            },
+        );
+    }
 
     let platform = Platform {
         triple: config.host_platform.rustc_target_spec.clone(),
