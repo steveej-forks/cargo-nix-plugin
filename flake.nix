@@ -145,6 +145,12 @@
             sampleProject = ./tests/sample-project-nodeps;
           };
 
+          dev-profile-test = pkgs.callPackage ./tests/dev-profile-test.nix {
+            inherit plugin nix;
+            pluginSrc = ./.;
+            testProject = ./tests/dev-profile-project;
+          };
+
           doctest-run-test = pkgs.callPackage ./tests/doctest-run-test.nix {
             inherit plugin nix;
             pluginSrc = ./.;
