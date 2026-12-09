@@ -8,6 +8,7 @@ members = ["member"]
 exclude = ["dep"]
 [dependencies]
 profile-member = { path = "member" }
+[dev-dependencies]
 profile-dep = { path = "dep" }
 [profile.dev]
 incremental = false

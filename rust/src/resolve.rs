@@ -215,6 +215,40 @@ pub fn resolve_workspace(
     root_features: &[String],
     no_default_features: bool,
 ) -> Result<WorkspaceResult, String> {
+    resolve_workspace_with_roots(
+        metadata_json,
+        cargo_lock,
+        target,
+        host_target,
+        MetadataRoots {
+            packages: root_packages,
+            features: root_features,
+            no_default_features,
+            tests: false,
+        },
+    )
+}
+
+pub struct MetadataRoots<'a> {
+    pub packages: Option<&'a [String]>,
+    pub features: &'a [String],
+    pub no_default_features: bool,
+    pub tests: bool,
+}
+
+pub fn resolve_workspace_with_roots(
+    metadata_json: &str,
+    cargo_lock: &str,
+    target: &TargetDescription,
+    host_target: &TargetDescription,
+    roots: MetadataRoots<'_>,
+) -> Result<WorkspaceResult, String> {
+    let MetadataRoots {
+        packages: root_packages,
+        features: root_features,
+        no_default_features,
+        tests,
+    } = roots;
     let metadata: Metadata = serde_json::from_str(metadata_json)
         .map_err(|e| format!("Failed to parse metadata: {e}"))?;
 
@@ -258,16 +292,30 @@ pub fn resolve_workspace(
         }
     }
 
+    let test_roots: std::collections::HashSet<&PackageId> = metadata
+        .workspace_members
+        .iter()
+        .filter(|id| {
+            tests
+                && pkgs_by_id.get(*id).is_some_and(|pkg| {
+                    root_packages
+                        .is_none_or(|roots| roots.iter().any(|name| name == pkg.name.as_str()))
+                })
+        })
+        .collect();
     let explicit_feature_controls =
-        root_packages.is_some() || !root_features.is_empty() || no_default_features;
+        tests || root_packages.is_some() || !root_features.is_empty() || no_default_features;
     let feature_resolution = if explicit_feature_controls {
         let feature_packages = metadata_feature_packages(
             &metadata,
             &nodes_by_id,
             &short_ids,
             &pkgs_by_id,
-            target,
-            host_target,
+            DependencyContexts {
+                target,
+                host: host_target,
+            },
+            &test_roots,
         )?;
         let roots = feature_resolve::seed_root_packages(
             &workspace_members,
@@ -341,6 +389,7 @@ pub fn resolve_workspace(
                 target: &resolved_features,
                 host: &host_resolved_features,
                 resolution: feature_resolution.as_ref(),
+                test_root: test_roots.contains(&pkg.id),
             },
         )?;
 
@@ -588,23 +637,24 @@ fn metadata_feature_packages(
     nodes_by_id: &HashMap<&PackageId, &cargo_metadata::Node>,
     short_ids: &HashMap<&PackageId, String>,
     pkgs_by_id: &HashMap<&PackageId, &Package>,
-    target: &TargetDescription,
-    host_target: &TargetDescription,
+    contexts: DependencyContexts<'_>,
+    test_roots: &std::collections::HashSet<&PackageId>,
 ) -> Result<HashMap<String, PackageFeatureInfo>, String> {
     let mut packages = HashMap::new();
-    let contexts = DependencyContexts {
-        target,
-        host: host_target,
-    };
 
     for pkg in &metadata.packages {
         let node = nodes_by_id.get(&pkg.id);
         let node_deps = node.map(|node| node_dependency_lookup(node, pkgs_by_id));
         let mut dependencies = Vec::new();
         let mut optional_deps = std::collections::BTreeSet::new();
+        let owner_proc_macro = pkg
+            .targets
+            .iter()
+            .any(|t| t.kind.contains(&TargetKind::ProcMacro));
 
         for dep in &pkg.dependencies {
-            if dep.kind == DependencyKind::Development {
+            let is_dev = dep.kind == DependencyKind::Development;
+            if is_dev && !test_roots.contains(&pkg.id) {
                 continue;
             }
             let (target_matches, host_matches) = dependency_platform_matches(dep, contexts);
@@ -647,7 +697,7 @@ fn metadata_feature_packages(
                 features: dep.features.clone(),
                 optional: dep.optional,
                 matches_target: target_matches,
-                matches_host: host_matches,
+                matches_host: host_matches && (!is_dev || owner_proc_macro),
                 is_build,
                 dep_is_proc_macro,
             });
@@ -747,6 +797,7 @@ struct ResolvedFeatureContexts<'a> {
     target: &'a [String],
     host: &'a [String],
     resolution: Option<&'a FeatureResolution>,
+    test_root: bool,
 }
 
 fn resolve_dependencies(
@@ -794,7 +845,10 @@ fn resolve_dependencies(
     let node_dep_lookup = node_dependency_lookup(node, pkgs_by_id);
 
     for dep in &pkg.dependencies {
-        if feature_contexts.resolution.is_some() && dep.kind == DependencyKind::Development {
+        if feature_contexts.resolution.is_some()
+            && !feature_contexts.test_root
+            && dep.kind == DependencyKind::Development
+        {
             continue;
         }
         let (target_matches, host_matches) = dependency_platform_matches(dep, contexts);
@@ -1997,6 +2051,7 @@ version = "0.1.0"
                 target: &[],
                 host: &[],
                 resolution: None,
+                test_root: false,
             },
         )
         .expect("test dependency resolution failed")
