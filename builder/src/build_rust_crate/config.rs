@@ -60,6 +60,10 @@ pub struct BuildConfig {
     /// verification reuses it instead of compiling the normal library again.
     #[serde(default)]
     pub reusable_root_lib: String,
+    /// False lets an installed test build skip the normal library when none
+    /// of its executable targets link it.
+    #[serde(default = "default_true")]
+    pub compile_root_lib: bool,
     #[serde(default = "default_codegen_units")]
     pub codegen_units: u32,
     #[serde(default)]

@@ -56,6 +56,9 @@ lib.makeOverridable
       debugInfo ? if release then 0 else 2,
       terminalArtifacts ? "install",
       reusableRootLib ? null,
+      # false lets an installed test build skip the normal library when none
+      # of its executable targets link it.
+      compileRootLib ? true,
       preUnpack,
       postUnpack,
       prePatch,
@@ -102,6 +105,7 @@ lib.makeOverridable
         "debugInfo"
         "terminalArtifacts"
         "reusableRootLib"
+        "compileRootLib"
         "codegenUnits"
         "cargoProfiles"
         "capLints"
@@ -197,6 +201,8 @@ lib.makeOverridable
           terminalArtifacts
           ;
         reusableRootLib = reusableRootLibPath;
+        # Set only when false, so every other derivation stays byte-identical.
+        ${if compileRootLib then null else "compileRootLib"} = false;
 
         src = crate.src or (fetchCrate { inherit (crate) crateName version sha256; });
         name =

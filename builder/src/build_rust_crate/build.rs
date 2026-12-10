@@ -71,6 +71,29 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         .into());
     }
 
+    let bins = resolve_bins(config);
+    let tests = if config.build_tests {
+        resolve_tests(config)
+    } else {
+        Vec::new()
+    };
+    let examples = if config.build_examples {
+        resolve_examples(config)?
+    } else {
+        Vec::new()
+    };
+    let example_tests = if config.build_tests {
+        test_examples(config).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let compiles_root_lib = compiles_root_lib(
+        config.compile_root_lib,
+        config.build_tests,
+        config.terminal_artifacts,
+        !bins.is_empty() || !tests.is_empty() || !examples.is_empty() || !example_tests.is_empty(),
+    );
+
     // A terminal verifier consumes the normal library's reusable output.
     // Install-mode builds and Clippy still compile the selected root library.
     if !config.reusable_root_lib.is_empty() {
@@ -99,7 +122,7 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
                 format!("{crate_name}=target/deps/{artifact}"),
             ]);
         }
-    } else if let Some(lib_src) = &lib_src {
+    } else if let Some(lib_src) = lib_src.as_ref().filter(|_| compiles_root_lib) {
         echo_colored(&format!("Building {lib_src} ({})", config.lib_name));
         let crate_types: Vec<&str> = config.crate_type.iter().map(|s| s.as_str()).collect();
         let mut extra = flags.meta.clone();
@@ -170,7 +193,6 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         run_cmd(&mut cmd, config.verbose)?;
     }
 
-    let bins = resolve_bins(config);
     let mut test_env: Vec<(String, String)> = Vec::new();
     if config.build_tests {
         let tmp = fs::canonicalize({
@@ -201,10 +223,8 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         bb.build(name, path, BinKind::Bin)?;
     }
 
-    if config.build_examples {
-        for (name, path) in resolve_examples(config)? {
-            bb.build(&name, &path, BinKind::Example)?;
-        }
+    for (name, path) in &examples {
+        bb.build(name, path, BinKind::Example)?;
     }
 
     if config.build_tests {
@@ -214,10 +234,10 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         for (name, path) in bins.iter().filter(|(name, _)| bin_has_test(config, name)) {
             bb.build(name, path, BinKind::Test { harness: true })?;
         }
-        for (name, path, harness) in resolve_tests(config) {
-            bb.build(&name, &path, BinKind::Test { harness })?;
+        for (name, path, harness) in &tests {
+            bb.build(name, path, BinKind::Test { harness: *harness })?;
         }
-        for example in test_examples(config) {
+        for example in example_tests {
             bb.build(
                 &example.name,
                 &example.path,
@@ -230,6 +250,22 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
 
     remove_object_files("target")?;
     Ok(())
+}
+
+/// Whether a build without a reusable root library compiles the normal
+/// library. An installed test build keeps only executables, and only its bins
+/// integration tests, and examples link the normal library; the `--test` library
+/// compiles from source either way.
+fn compiles_root_lib(
+    compile_root_lib: bool,
+    build_tests: bool,
+    terminal_artifacts: TerminalArtifacts,
+    has_library_consumers: bool,
+) -> bool {
+    compile_root_lib
+        || !build_tests
+        || terminal_artifacts != TerminalArtifacts::Install
+        || has_library_consumers
 }
 
 fn root_is_rust_linkable(root: &CrateMetadata) -> bool {
@@ -607,4 +643,32 @@ fn search_bin_path(bin_name: &str, lib_path: &str, lib_name: &str) -> Option<Str
         "src/main.rs".into(),
     ]);
     candidates.into_iter().find(|c| Path::new(c).exists())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_test_build_that_links_the_normal_library_nowhere_skips_it_when_allowed() {
+        let compiles = compiles_root_lib(false, true, TerminalArtifacts::Install, false);
+        assert!(!compiles);
+    }
+
+    #[test]
+    fn every_other_build_compiles_the_normal_library() {
+        use TerminalArtifacts::{Discard, Install, Metadata};
+        for (allowed, build_tests, mode, linked) in [
+            (true, true, Install, false),
+            (false, true, Install, true),
+            (false, false, Install, false),
+            (false, true, Metadata, false),
+            (false, true, Discard, false),
+        ] {
+            assert!(
+                compiles_root_lib(allowed, build_tests, mode, linked),
+                "{allowed} {build_tests} {mode:?} {linked}"
+            );
+        }
+    }
 }
