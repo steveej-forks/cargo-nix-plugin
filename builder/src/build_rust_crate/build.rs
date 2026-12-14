@@ -579,7 +579,10 @@ pub(super) fn resolve_tests(config: &BuildConfig) -> Vec<(String, String, bool)>
     }
     if config.autotests {
         for (name, path) in inferred_tests() {
-            let taken = tests.iter().any(|(n, p, _)| *n == name || *p == path);
+            let taken = config
+                .crate_tests
+                .iter()
+                .any(|t| t.name == name || t.path.as_deref() == Some(path.as_str()));
             if !taken {
                 tests.push((name, path, true));
             }
