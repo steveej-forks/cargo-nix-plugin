@@ -1,7 +1,7 @@
 //! Shared JSON input boundary for the plugin and standalone resolver.
 
 use crate::cfg_eval::TargetDescription;
-use crate::resolve::{resolve_workspace, WorkspaceResult};
+use crate::resolve::{resolve_workspace_with_roots, MetadataRoots, WorkspaceResult};
 
 /// Access permitted by the calling transport.
 pub enum ResolverAccess {
@@ -59,6 +59,8 @@ struct PluginInput {
     #[serde(default)]
     no_default_features: bool,
     #[serde(default)]
+    test_roots: bool,
+    #[serde(default)]
     proc_macro_crates: Vec<String>,
     #[serde(default)]
     cargo_home: Option<String>,
@@ -103,18 +105,26 @@ fn validate_and_resolve(
                     "'cargoLock' is required when 'metadata' is provided.".to_string(),
                 )
             })?;
-            resolve_workspace(
+            resolve_workspace_with_roots(
                 metadata,
                 cargo_lock,
                 &input.target,
                 &input.host_target,
-                input.root_packages.as_deref(),
-                &input.root_features,
-                input.no_default_features,
+                MetadataRoots {
+                    packages: input.root_packages.as_deref(),
+                    features: &input.root_features,
+                    no_default_features: input.no_default_features,
+                    tests: input.test_roots,
+                },
             )
             .map_err(InputError::Resolve)
         }
         (None, Some(manifest_path)) => {
+            if input.test_roots {
+                return Err(InputError::Resolve(
+                    "testRoots requires explicit Cargo metadata".into(),
+                ));
+            }
             let workspace_root = std::path::Path::new(manifest_path)
                 .parent()
                 .ok_or_else(|| {

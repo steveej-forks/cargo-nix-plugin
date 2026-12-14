@@ -60,6 +60,8 @@
   # Optional: workspace member names to seed as feature-resolution roots.
   # Null preserves workspace-wide resolution.
   rootPackages ? null,
+  # Include dev-dependencies of the selected metadata roots in the test graph.
+  testRoots ? false,
   # Optional: disable default features on root packages.
   noDefaultFeatures ? false,
 
@@ -382,6 +384,7 @@ let
         // lib.optionalAttrs (cargoHome != null) { inherit cargoHome; }
         // lib.optionalAttrs (cratesIoIndex != null) { inherit cratesIoIndex; }
     )
+    // lib.optionalAttrs testRoots { inherit testRoots; }
     // lib.optionalAttrs (metadata == null && gitSources' != { }) { gitSources = gitSources'; }
     // lib.optionalAttrs allowExternalPathDeps { inherit allowExternalPathDeps; }
   );
