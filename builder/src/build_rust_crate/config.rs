@@ -61,7 +61,7 @@ pub struct BuildConfig {
     #[serde(default)]
     pub reusable_root_lib: String,
     /// False lets an installed test build skip the normal library when none
-    /// of its bins or integration tests link it.
+    /// of its executable targets link it.
     #[serde(default = "default_true")]
     pub compile_root_lib: bool,
     #[serde(default = "default_codegen_units")]
