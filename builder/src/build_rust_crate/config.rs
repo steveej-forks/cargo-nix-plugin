@@ -53,6 +53,8 @@ pub struct BuildConfig {
     #[serde(default)]
     pub build_examples: bool,
     pub debug_info: u8,
+    #[serde(default)]
+    pub cargo_profiles: Option<CargoProfiles>,
     pub terminal_artifacts: TerminalArtifacts,
     /// Installed lib output for this same package/configuration. Terminal
     /// verification reuses it instead of compiling the normal library again.
@@ -375,4 +377,21 @@ impl BuildConfig {
     pub fn lib_path_output(&self) -> Option<&str> {
         self.outputs.get("lib").map(|s| s.as_str())
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CargoProfiles {
+    pub target: CompilationProfile,
+    pub build_script: CompilationProfile,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompilationProfile {
+    pub opt_level: String,
+    pub debug_info: u8,
+    pub codegen_units: Option<u32>,
+    pub debug_assertions: bool,
+    pub overflow_checks: bool,
 }
