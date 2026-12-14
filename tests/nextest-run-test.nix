@@ -52,6 +52,14 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
       echo 'FAIL: a bin with test = false is present in the report'
       exit 1
     fi
+    if grep -q 'nodeps-lib::feature-gated' "$report"; then
+      echo 'FAIL: autodiscovery restored a test with unmet required-features'
+      exit 1
+    fi
+    gatedDrv=$(nix-instantiate \
+      --option plugin-files "${plugin}/lib/nix/plugins" \
+      --expr "((import ${pluginSrc}/lib { pkgs = import ${pkgs.path} { system = \"${pkgs.stdenv.hostPlatform.system}\"; }; src = ${sampleProject}; rootFeatures = [ \"nodeps-lib/gated-test\" ]; }).workspaceMembers.nodeps-lib.nextestRun)")
+    grep -q 'feature_gated_integration_test' "$(nix-store --realize "$gatedDrv")"
     testsDrv=$(nix-instantiate \
       --option plugin-files "${plugin}/lib/nix/plugins" \
       --expr "($cargoNixExpr).workspaceMembers.nodeps-lib.buildTests")
