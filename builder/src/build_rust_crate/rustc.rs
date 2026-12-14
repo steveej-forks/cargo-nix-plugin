@@ -83,9 +83,29 @@ fn find_rustc_prefix_on_path() -> Option<String> {
         .and_then(|bin| Some(bin.parent()?.to_string_lossy().into_owned()))
 }
 
-/// Base rustc flags: opt level, codegen-units, remap, linker, --target, user opts.
-fn base_rustc_flags(config: &BuildConfig) -> Vec<String> {
+pub(super) fn profile_args(config: &BuildConfig, build_script: bool) -> Vec<String> {
     let mut flags = Vec::new();
+    if let Some(profiles) = &config.cargo_profiles {
+        let profile = if build_script {
+            &profiles.build_script
+        } else {
+            &profiles.target
+        };
+        let on_off = |enabled| if enabled { "on" } else { "off" };
+        for option in [
+            format!("opt-level={}", profile.opt_level),
+            format!("debuginfo={}", profile.debug_info),
+            format!("debug-assertions={}", on_off(profile.debug_assertions)),
+            format!("overflow-checks={}", on_off(profile.overflow_checks)),
+            "embed-bitcode=no".into(),
+        ] {
+            flags.extend(["-C".into(), option]);
+        }
+        if let Some(units) = profile.codegen_units {
+            flags.extend(["-C".into(), format!("codegen-units={units}")]);
+        }
+        return flags;
+    }
 
     if config.release {
         flags.extend_from_slice(&["-C".into(), "opt-level=3".into()]);
@@ -96,6 +116,12 @@ fn base_rustc_flags(config: &BuildConfig) -> Vec<String> {
         "-C".into(),
         format!("codegen-units={n}", n = config.codegen_units),
     ]);
+    flags
+}
+
+/// Base rustc flags: profile, remap, linker, --target, user opts.
+fn base_rustc_flags(config: &BuildConfig) -> Vec<String> {
+    let mut flags = profile_args(config, false);
 
     if let Ok(build_top) = std::env::var("NIX_BUILD_TOP") {
         flags.push(format!("--remap-path-prefix={build_top}=/"));

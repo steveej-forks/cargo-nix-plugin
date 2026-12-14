@@ -206,14 +206,7 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
             .arg("--cap-lints")
             .arg(&config.cap_lints);
 
-        if config.release {
-            cmd.args(["-C", "opt-level=3"]);
-        }
-        cmd.args(["-C", &format!("debuginfo={}", config.debug_info)]);
-        cmd.args([
-            "-C",
-            &format!("codegen-units={n}", n = config.codegen_units),
-        ]);
+        cmd.args(super::rustc::profile_args(config, true));
         for o in &config.extra_rustc_opts_for_build_rs {
             cmd.arg(o);
         }
@@ -405,7 +398,17 @@ pub fn build_env(config: &BuildConfig, out_dir: &str) -> BTreeMap<String, String
     env.extend(target_cfg_env(config));
     // rustc reports debug_assertions unconditionally; cargo overrides it from
     // the profile (custom_build.rs:368).
-    if config.release {
+    if let Some(profiles) = &config.cargo_profiles {
+        let profile = &profiles.target;
+        env.insert("DEBUG".into(), (profile.debug_info > 0).to_string());
+        env.insert("OPT_LEVEL".into(), profile.opt_level.clone());
+        env.insert("PROFILE".into(), "debug".into());
+        if profile.debug_assertions {
+            env.insert("CARGO_CFG_DEBUG_ASSERTIONS".into(), String::new());
+        } else {
+            env.remove("CARGO_CFG_DEBUG_ASSERTIONS");
+        }
+    } else if config.release {
         env.remove("CARGO_CFG_DEBUG_ASSERTIONS");
     }
     env.remove("CARGO_CFG_PROC_MACRO");

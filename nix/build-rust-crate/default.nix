@@ -107,6 +107,7 @@ lib.makeOverridable
         "reusableRootLib"
         "compileRootLib"
         "codegenUnits"
+        "cargoProfiles"
         "capLints"
         "links"
         "extraRustcOpts"
@@ -419,7 +420,7 @@ lib.makeOverridable
           runHook postInstall
         '';
 
-        dontStrip = debugInfo > 0;
+        dontStrip = (crate.cargoProfiles.target.debugInfo or debugInfo) > 0;
         stripExclude = [ "*.rlib" ];
 
         outputs =
@@ -451,6 +452,7 @@ lib.makeOverridable
           ];
         };
       }
+      // lib.optionalAttrs (crate ? cargoProfiles) { inherit (crate) cargoProfiles; }
       // extraDerivationAttrs
     )
   )
