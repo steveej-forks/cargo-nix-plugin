@@ -48,6 +48,8 @@ pkgs.runCommand "cargo-nix-dev-profile-test"
         cargoLock = builtins.readFile (${testProject} + \"/Cargo.lock\");
         metadata = cargoMetadata;
         cargoProfile = \"fast-dev\";
+        rootPackages = [ \"profile-root\" ];
+        testRoots = true;
       }).workspaceMembers.profile-root.nextestRun")
     report=$(nix-store --realize "$drv")
     grep -F development_profile_matches_cargo "$report"
