@@ -151,6 +151,7 @@ mod tests {
             bso_bins: vec![],
             bso_bin: BTreeMap::new(),
             bso_tests: vec![],
+            bso_examples: vec![],
             bso_cdylib: vec![],
             out_dir: vec!["-L".into(), "/build/out".into()],
             cap_lints: "allow".into(),

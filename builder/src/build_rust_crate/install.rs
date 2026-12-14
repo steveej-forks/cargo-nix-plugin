@@ -24,6 +24,11 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         return write_verdict(config);
     }
 
+    if !config.reusable_root_lib.is_empty() {
+        install_executables(config)?;
+        return write_verdict(config);
+    }
+
     let lib_out = config.lib_path_output().unwrap_or(out);
     fs::create_dir_all(lib_out)?;
 
@@ -106,12 +111,7 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     // OUT_DIR data; compiled executables and dep-info are not downstream inputs.
     copy_build_output_dirs("target/build", &format!("{lib_out}/lib"))?;
 
-    // Copy binaries
-    if dir_has_files("target/bin") {
-        let dst = format!("{out}/bin");
-        fs::create_dir_all(&dst)?;
-        copy_tree("target/bin", &dst)?;
-    }
+    install_executables(config)?;
 
     write_verdict(config)
 }
@@ -178,14 +178,16 @@ fn write_verdict(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>>
     } else {
         format!("{}\n", paths.join("\n"))
     };
-    let closure_output =
-        if config.terminal_artifacts == TerminalArtifacts::Install && !config.build_tests {
-            config
-                .lib_path_output()
-                .unwrap_or_else(|| config.out_path())
-        } else {
-            config.out_path()
-        };
+    let closure_output = if config.terminal_artifacts == TerminalArtifacts::Install
+        && !config.build_tests
+        && config.reusable_root_lib.is_empty()
+    {
+        config
+            .lib_path_output()
+            .unwrap_or_else(|| config.out_path())
+    } else {
+        config.out_path()
+    };
     let closure_support = format!("{closure_output}/nix-support");
     fs::create_dir_all(&closure_support)?;
     fs::write(
@@ -195,10 +197,22 @@ fn write_verdict(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
+fn install_executables(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
+    let dst = format!("{}/bin", config.out_path());
+    for src in ["target/bin", "target/examples"] {
+        if dir_has_files(src) {
+            fs::create_dir_all(&dst)?;
+            copy_tree(src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
 fn install_tests(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     let out = config.out_path();
     let tests_dst = format!("{out}/tests");
     let bin_dst = format!("{out}/bin");
+    let examples_dst = format!("{out}/test-examples");
     fs::create_dir_all(&tests_dst)?;
     fs::create_dir_all(&bin_dst)?;
 
@@ -206,12 +220,14 @@ fn install_tests(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>>
     // and runTests doesn't execute them).
     for (dir, dst) in [
         ("target/tests", tests_dst.as_str()),
+        ("target/test-examples", examples_dst.as_str()),
         ("target/lib", tests_dst.as_str()),
         ("target/bin", bin_dst.as_str()),
     ] {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
+        fs::create_dir_all(dst)?;
         for entry in entries.flatten() {
             let p = entry.path();
             let name = p.file_name().unwrap().to_string_lossy();
@@ -226,7 +242,7 @@ fn install_tests(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>>
         }
     }
 
-    super::nextest::write_binaries_metadata(config, &tests_dst)?;
+    super::nextest::write_binaries_metadata(config, &tests_dst, &examples_dst)?;
     Ok(())
 }
 

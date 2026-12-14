@@ -50,11 +50,14 @@ lib.makeOverridable
       extraRustcOpts,
       extraRustcOptsForBuildRs,
       buildTests,
+      buildExamples ? false,
+      crateBin ? null,
+      crateExample ? null,
       debugInfo ? if release then 0 else 2,
       terminalArtifacts ? "install",
       reusableRootLib ? null,
       # false lets an installed test build skip the normal library when none
-      # of its bins or integration tests link it.
+      # of its executable targets link it.
       compileRootLib ? true,
       preUnpack,
       postUnpack,
@@ -71,7 +74,7 @@ lib.makeOverridable
 
     let
       crate = crate_ // (lib.attrByPath [ crate_.crateName ] (attr: { }) crateOverrides crate_);
-      dependencies_ = dependencies ++ lib.optionals buildTests devDependencies;
+      dependencies_ = dependencies ++ lib.optionals (buildTests || buildExamples) devDependencies;
       buildDependencies_ = buildDependencies;
       # Every input-`crate` key we re-derive below. Anything not listed
       # leaks through extraDerivationAttrs and //-overrides the computed
@@ -82,6 +85,7 @@ lib.makeOverridable
         "buildInputs"
         "nativeCheckInputs"
         "crateBin"
+        "crateExample"
         "crateLib"
         "libName"
         "libPath"
@@ -97,6 +101,7 @@ lib.makeOverridable
         "colors"
         "edition"
         "buildTests"
+        "buildExamples"
         "debugInfo"
         "terminalArtifacts"
         "reusableRootLib"
@@ -140,6 +145,11 @@ lib.makeOverridable
       extraRustcOptsForBuildRs_ = extraRustcOptsForBuildRs;
       capLints_ = capLints;
       buildTests_ = buildTests;
+      crateBin_ = lib.filter (bin: !(bin ? name && bin.name == ",")) (
+        if crateBin != null then crateBin else (crate.crateBin or [ ])
+      );
+      crateExample_ = if crateExample != null then crateExample else (crate.crateExample or [ ]);
+      hasCrateBin_ = crateBin != null || crate ? crateBin;
       terminalArtifacts_ = terminalArtifacts;
       reusableRootLib_ = reusableRootLib;
       reusableRootLibPath = lib.optionalString (reusableRootLib_ != null) (
@@ -155,9 +165,16 @@ lib.makeOverridable
       "discard"
       "metadata"
     ]) "buildRustCrate: terminalArtifacts must be one of install, discard, or metadata";
-    assert lib.assertMsg (
-      reusableRootLib == null || terminalArtifacts != "install"
-    ) "buildRustCrate: reusableRootLib is only valid for non-install terminal modes";
+    assert lib.assertMsg
+      (
+        reusableRootLib == null
+        || terminalArtifacts != "install"
+        ||
+          builtins.length (
+            (if crateBin == null then [ ] else crateBin) ++ (if crateExample == null then [ ] else crateExample)
+          ) == 1
+      )
+      "buildRustCrate: install mode with reusableRootLib requires exactly one explicit executable target";
     stdenv.mkDerivation (
       rec {
         __structuredAttrs = true;
@@ -178,6 +195,7 @@ lib.makeOverridable
           preInstall
           postInstall
           buildTests
+          buildExamples
           debugInfo
           terminalArtifacts
           ;
@@ -262,7 +280,10 @@ lib.makeOverridable
         # dependencies at this boundary.
         dependencyClosurePaths = uniquePaths (
           if reusableRootLib_ != null then
-            [ reusableRootLibPath ] ++ map (dep: toString (lib.getLib dep)) (lib.optionals buildTests devDependencies)
+            [ reusableRootLibPath ]
+            ++ map (dep: toString (lib.getLib dep)) (
+              lib.optionals (buildTests || buildExamples) devDependencies
+            )
           else
             map (dep: dep.libOut) (depExterns ++ buildDepExterns)
         );
@@ -316,8 +337,9 @@ lib.makeOverridable
         workspace_member = crate.workspace_member or null;
         # Strip the crate2nix "empty [[bin]]" sentinel so the builder doesn't
         # try to compile a binary named `,`.
-        crateBin = lib.filter (bin: !(bin ? name && bin.name == ",")) (crate.crateBin or [ ]);
-        hasCrateBin = crate ? crateBin;
+        crateBin = crateBin_;
+        hasCrateBin = hasCrateBin_;
+        crateExample = crateExample_;
         crateAuthors = if crate ? authors && lib.isList crate.authors then crate.authors else [ ];
         crateDescription = crate.description or "";
         crateHomepage = crate.homepage or "";
@@ -401,14 +423,18 @@ lib.makeOverridable
         stripExclude = [ "*.rlib" ];
 
         outputs =
-          if buildTests || terminalArtifacts != "install" then
+          if buildTests || terminalArtifacts != "install" || reusableRootLib_ != null then
             [ "out" ]
           else
             [
               "out"
               "lib"
             ];
-        outputDev = if buildTests || terminalArtifacts != "install" then [ "out" ] else [ "lib" ];
+        outputDev =
+          if buildTests || terminalArtifacts != "install" || reusableRootLib_ != null then
+            [ "out" ]
+          else
+            [ "lib" ];
 
         # Exposed for downstream introspection (cross tests etc.). passthru
         # keeps __structuredAttrs from JSON-serialising the full drvs.

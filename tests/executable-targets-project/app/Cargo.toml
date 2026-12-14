@@ -1,0 +1,23 @@
+[package]
+name = "executable-app"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+example-feature = []
+
+[dev-dependencies]
+example-support = { path = "../support" }
+
+[[bin]]
+name = "first-bin"
+path = "src/bin/first.rs"
+
+[[bin]]
+name = "second-bin"
+path = "src/bin/second.rs"
+
+[[example]]
+name = "dev-example"
+path = "examples/dev.rs"
+required-features = ["example-feature"]

@@ -1,0 +1,166 @@
+{
+  "packages": [
+    {
+      "name": "example-support",
+      "version": "0.1.0",
+      "id": "path+file:///workspace/support#example-support@0.1.0",
+      "license": null,
+      "license_file": null,
+      "description": null,
+      "source": null,
+      "dependencies": [],
+      "targets": [
+        {
+          "kind": ["lib"],
+          "crate_types": ["lib"],
+          "name": "example_support",
+          "src_path": "/workspace/support/src/lib.rs",
+          "edition": "2021",
+          "doc": true,
+          "doctest": true,
+          "test": true
+        }
+      ],
+      "features": {},
+      "manifest_path": "/workspace/support/Cargo.toml",
+      "metadata": null,
+      "publish": null,
+      "authors": [],
+      "categories": [],
+      "keywords": [],
+      "readme": null,
+      "repository": null,
+      "homepage": null,
+      "documentation": null,
+      "edition": "2021",
+      "links": null,
+      "default_run": null,
+      "rust_version": null
+    },
+    {
+      "name": "executable-app",
+      "version": "0.1.0",
+      "id": "path+file:///workspace/app#executable-app@0.1.0",
+      "license": null,
+      "license_file": null,
+      "description": null,
+      "source": null,
+      "dependencies": [
+        {
+          "name": "example-support",
+          "source": null,
+          "req": "*",
+          "kind": "dev",
+          "rename": null,
+          "optional": false,
+          "uses_default_features": true,
+          "features": [],
+          "target": null,
+          "registry": null,
+          "path": "/workspace/support"
+        }
+      ],
+      "targets": [
+        {
+          "kind": ["lib"],
+          "crate_types": ["lib"],
+          "name": "executable_app",
+          "src_path": "/workspace/app/src/lib.rs",
+          "edition": "2021",
+          "doc": true,
+          "doctest": true,
+          "test": true
+        },
+        {
+          "kind": ["bin"],
+          "crate_types": ["bin"],
+          "name": "first-bin",
+          "src_path": "/workspace/app/src/bin/first.rs",
+          "edition": "2021",
+          "doc": true,
+          "doctest": false,
+          "test": true
+        },
+        {
+          "kind": ["bin"],
+          "crate_types": ["bin"],
+          "name": "second-bin",
+          "src_path": "/workspace/app/src/bin/second.rs",
+          "edition": "2021",
+          "doc": true,
+          "doctest": false,
+          "test": true
+        },
+        {
+          "kind": ["example"],
+          "crate_types": ["bin"],
+          "name": "dev-example",
+          "src_path": "/workspace/app/examples/dev.rs",
+          "edition": "2021",
+          "required-features": ["example-feature"],
+          "doc": false,
+          "doctest": false,
+          "test": false
+        }
+      ],
+      "features": {
+        "example-feature": []
+      },
+      "manifest_path": "/workspace/app/Cargo.toml",
+      "metadata": null,
+      "publish": null,
+      "authors": [],
+      "categories": [],
+      "keywords": [],
+      "readme": null,
+      "repository": null,
+      "homepage": null,
+      "documentation": null,
+      "edition": "2021",
+      "links": null,
+      "default_run": null,
+      "rust_version": null
+    }
+  ],
+  "workspace_members": [
+    "path+file:///workspace/app#executable-app@0.1.0",
+    "path+file:///workspace/support#example-support@0.1.0"
+  ],
+  "workspace_default_members": [
+    "path+file:///workspace/app#executable-app@0.1.0",
+    "path+file:///workspace/support#example-support@0.1.0"
+  ],
+  "resolve": {
+    "nodes": [
+      {
+        "id": "path+file:///workspace/support#example-support@0.1.0",
+        "dependencies": [],
+        "deps": [],
+        "features": []
+      },
+      {
+        "id": "path+file:///workspace/app#executable-app@0.1.0",
+        "dependencies": ["path+file:///workspace/support#example-support@0.1.0"],
+        "deps": [
+          {
+            "name": "example_support",
+            "pkg": "path+file:///workspace/support#example-support@0.1.0",
+            "dep_kinds": [
+              {
+                "kind": "dev",
+                "target": null
+              }
+            ]
+          }
+        ],
+        "features": ["example-feature"]
+      }
+    ],
+    "root": null
+  },
+  "target_directory": "/workspace/target",
+  "build_directory": "/workspace/target",
+  "version": 1,
+  "workspace_root": "/workspace",
+  "metadata": null
+}

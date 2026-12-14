@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::resolve::{BinTarget, TestTarget};
+use crate::resolve::{BinTarget, ExampleTarget, TestTarget};
 
 /// Parsed workspace Cargo.toml — just what we need for workspace member info.
 #[derive(Debug)]
@@ -53,6 +53,7 @@ pub(super) struct WorkspaceMember {
     pub(super) lib_name: Option<String>,
     pub(super) lib_crate_types: Vec<String>,
     pub(super) bin_targets: Vec<BinTarget>,
+    pub(super) example_targets: Vec<ExampleTarget>,
     pub(super) test_targets: Vec<TestTarget>,
     pub(super) authors: Vec<String>,
 }
@@ -351,29 +352,19 @@ fn parse_member_manifest(
     let lib_path = lib
         .and_then(|l| l.get("path"))
         .and_then(|v| v.as_str())
-        .map(String::from);
+        .map(String::from)
+        .or_else(|| {
+            (pkg.get("autolib").and_then(|v| v.as_bool()).unwrap_or(true)
+                && manifest_dir.join("src/lib.rs").is_file())
+            .then(|| "src/lib.rs".to_string())
+        });
     let lib_name = lib
         .and_then(|l| l.get("name"))
         .and_then(|v| v.as_str())
         .map(|n| n.replace('-', "_"));
 
-    // Parse bin targets
-    let bin_targets: Vec<BinTarget> = toml
-        .get("bin")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| {
-                    let name = item.get("name")?.as_str()?;
-                    let path = item.get("path")?.as_str()?;
-                    Some(BinTarget {
-                        name: name.to_string(),
-                        path: path.to_string(),
-                    })
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let bin_targets = discover_bin_targets(toml, pkg, manifest_dir, &name);
+    let example_targets = discover_example_targets(toml, pkg, manifest_dir);
 
     let test_targets = discover_test_targets(toml, pkg, manifest_dir);
 
@@ -428,9 +419,170 @@ fn parse_member_manifest(
         lib_name,
         lib_crate_types,
         bin_targets,
+        example_targets,
         test_targets,
         authors,
     })
+}
+
+fn discover_bin_targets(
+    toml: &toml::Value,
+    pkg: &toml::Value,
+    manifest_dir: &Path,
+    package_name: &str,
+) -> Vec<BinTarget> {
+    let mut by_name = BTreeMap::new();
+    if pkg
+        .get("autobins")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+    {
+        if manifest_dir.join("src/main.rs").is_file() {
+            by_name.insert(
+                package_name.to_string(),
+                BinTarget {
+                    name: package_name.to_string(),
+                    path: "src/main.rs".to_string(),
+                    required_features: Vec::new(),
+                },
+            );
+        }
+        discover_directory_targets(manifest_dir, "src/bin", |name, path| BinTarget {
+            name,
+            path,
+            required_features: Vec::new(),
+        })
+        .into_iter()
+        .for_each(|target| {
+            by_name.insert(target.name.clone(), target);
+        });
+    }
+    let mut explicit_targets = BTreeMap::new();
+    for item in toml
+        .get("bin")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let discovered = by_name.get(name);
+        let path = item
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| discovered.map(|target| target.path.clone()))
+            .unwrap_or_else(|| format!("src/bin/{name}.rs"));
+        explicit_targets.insert(
+            name.to_string(),
+            BinTarget {
+                name: name.to_string(),
+                path,
+                required_features: toml_str_array(item.get("required-features")),
+            },
+        );
+    }
+    let explicit_paths: HashSet<PathBuf> = explicit_targets
+        .values()
+        .map(|target| normalize_path(&manifest_dir.join(&target.path)))
+        .collect();
+    by_name.retain(|name, target| {
+        !explicit_targets.contains_key(name)
+            && !explicit_paths.contains(&normalize_path(&manifest_dir.join(&target.path)))
+    });
+    by_name.extend(explicit_targets);
+    by_name.into_values().collect()
+}
+
+fn discover_example_targets(
+    toml: &toml::Value,
+    pkg: &toml::Value,
+    manifest_dir: &Path,
+) -> Vec<ExampleTarget> {
+    let mut by_name = BTreeMap::new();
+    if pkg
+        .get("autoexamples")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true)
+    {
+        for target in
+            discover_directory_targets(manifest_dir, "examples", |name, path| ExampleTarget {
+                name,
+                path,
+                required_features: Vec::new(),
+                test: false,
+            })
+        {
+            by_name.insert(target.name.clone(), target);
+        }
+    }
+    let mut explicit_targets = BTreeMap::new();
+    for item in toml
+        .get("example")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let discovered = by_name.get(name);
+        let path = item
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .or_else(|| discovered.map(|target| target.path.clone()))
+            .unwrap_or_else(|| format!("examples/{name}.rs"));
+        explicit_targets.insert(
+            name.to_string(),
+            ExampleTarget {
+                name: name.to_string(),
+                path,
+                required_features: toml_str_array(item.get("required-features")),
+                test: item.get("test").and_then(|v| v.as_bool()).unwrap_or(false),
+            },
+        );
+    }
+    let explicit_paths: HashSet<PathBuf> = explicit_targets
+        .values()
+        .map(|target| normalize_path(&manifest_dir.join(&target.path)))
+        .collect();
+    by_name.retain(|name, target| {
+        !explicit_targets.contains_key(name)
+            && !explicit_paths.contains(&normalize_path(&manifest_dir.join(&target.path)))
+    });
+    by_name.extend(explicit_targets);
+    by_name.into_values().collect()
+}
+
+fn discover_directory_targets<T>(
+    manifest_dir: &Path,
+    relative_dir: &str,
+    make_target: impl Fn(String, String) -> T,
+) -> Vec<T> {
+    let mut targets = Vec::new();
+    let Some(entries) = std::fs::read_dir(manifest_dir.join(relative_dir)).ok() else {
+        return targets;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if path.is_file() && name.ends_with(".rs") {
+            targets.push(make_target(
+                name.trim_end_matches(".rs").to_string(),
+                format!("{relative_dir}/{name}"),
+            ));
+        } else if path.join("main.rs").is_file() {
+            targets.push(make_target(
+                name.to_string(),
+                format!("{relative_dir}/{name}/main.rs"),
+            ));
+        }
+    }
+    targets
 }
 
 /// Cargo's integration-test target autodiscovery (`autotests` on:
@@ -876,6 +1028,78 @@ mod tests {
             .map(|t| t.name)
             .collect();
         assert_eq!(names, vec!["explicit".to_string()]);
+    }
+
+    #[test]
+    fn parse_member_discovers_bins_and_examples_like_cargo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        std::fs::create_dir_all(dir.join("src/bin/tool-dir")).unwrap();
+        std::fs::create_dir_all(dir.join("examples/example-dir")).unwrap();
+        std::fs::write(dir.join("src/main.rs"), "").unwrap();
+        std::fs::write(dir.join("src/bin/tool.rs"), "").unwrap();
+        std::fs::write(dir.join("src/bin/tool-dir/main.rs"), "").unwrap();
+        std::fs::write(dir.join("examples/demo.rs"), "").unwrap();
+        std::fs::write(dir.join("examples/example-dir/main.rs"), "").unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            r#"
+            [package]
+            name = "fixture-package"
+            version = "0.1.0"
+
+            [[bin]]
+            name = "renamed-tool"
+            path = "src/bin/tool.rs"
+            required-features = ["cli"]
+
+            [[example]]
+            name = "renamed-demo"
+            path = "examples/demo.rs"
+            required-features = ["demo-feature"]
+            test = true
+            "#,
+        )
+        .unwrap();
+
+        let root = parse_workspace(dir).unwrap().root_package.unwrap();
+        assert_eq!(
+            root.bin_targets,
+            vec![
+                BinTarget {
+                    name: "fixture-package".into(),
+                    path: "src/main.rs".into(),
+                    required_features: Vec::new(),
+                },
+                BinTarget {
+                    name: "renamed-tool".into(),
+                    path: "src/bin/tool.rs".into(),
+                    required_features: vec!["cli".into()],
+                },
+                BinTarget {
+                    name: "tool-dir".into(),
+                    path: "src/bin/tool-dir/main.rs".into(),
+                    required_features: Vec::new(),
+                },
+            ]
+        );
+        assert_eq!(
+            root.example_targets,
+            vec![
+                ExampleTarget {
+                    name: "example-dir".into(),
+                    path: "examples/example-dir/main.rs".into(),
+                    required_features: Vec::new(),
+                    test: false,
+                },
+                ExampleTarget {
+                    name: "renamed-demo".into(),
+                    path: "examples/demo.rs".into(),
+                    required_features: vec!["demo-feature".into()],
+                    test: true,
+                },
+            ]
+        );
     }
 
     /// An excluded crate matching `crates/*` must not become a member —

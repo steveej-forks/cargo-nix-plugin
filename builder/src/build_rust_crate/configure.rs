@@ -26,6 +26,8 @@ pub struct BuildScriptOutputs {
     pub link_args_bin: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub link_args_tests: Vec<String>,
+    #[serde(default)]
+    pub link_args_examples: Vec<String>,
     pub link_libs: Vec<String>,
     pub link_search: Vec<String>,
     pub cdylib_link_args: Vec<String>,
@@ -48,6 +50,7 @@ impl BuildScriptOutputs {
             .chain(&mut self.link_args_lib)
             .chain(&mut self.link_args_bins)
             .chain(&mut self.link_args_tests)
+            .chain(&mut self.link_args_examples)
             .chain(&mut self.link_libs)
             .chain(&mut self.link_search)
             .chain(&mut self.cdylib_link_args)
@@ -526,11 +529,11 @@ fn parse_build_script_output(stdout: &str, out_dir: &str) -> BuildScriptOutputs 
         } else if let Some(v) = d.strip_prefix("rustc-link-arg-tests=") {
             bso.link_args_tests
                 .extend_from_slice(&["-C".into(), format!("link-arg={v}")]);
-        } else if d.starts_with("rustc-link-arg-examples=")
-            || d.starts_with("rustc-link-arg-benches=")
-            || d.starts_with("rerun-if-")
-        {
-            // Accepted but inert (no example/bench targets; rerun-if-* meaningless in sandbox).
+        } else if let Some(v) = d.strip_prefix("rustc-link-arg-examples=") {
+            bso.link_args_examples
+                .extend_from_slice(&["-C".into(), format!("link-arg={v}")]);
+        } else if d.starts_with("rustc-link-arg-benches=") || d.starts_with("rerun-if-") {
+            // Accepted but inert (no bench targets; rerun-if-* is meaningless in a sandbox).
         } else if let Some(v) = d.strip_prefix("rustc-link-lib=") {
             bso.link_libs.push(v.into());
         } else if let Some(v) = d.strip_prefix("rustc-link-search=") {
@@ -911,6 +914,7 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
                     name,
                     path,
                     required_features,
+                    no_test: bin.get("test").and_then(|v| v.as_bool()) == Some(false),
                 });
             }
         }
@@ -926,12 +930,30 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
                         name: Some(name),
                         path: Some(path),
                         required_features: Vec::new(),
+                        no_test: false,
                     });
                 }
             }
         }
         if !config.crate_bin.is_empty() {
             config.has_crate_bin = true;
+        }
+    }
+
+    for example in doc
+        .get("example")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if example.get("harness").and_then(|v| v.as_bool()) == Some(false)
+            && let Some(name) = example.get("name").and_then(|v| v.as_str())
+            && let Some(target) = config
+                .crate_example
+                .iter_mut()
+                .find(|target| target.name == name)
+        {
+            target.no_harness = true;
         }
     }
 
@@ -1090,7 +1112,8 @@ cargo:rustc-link-arg-bins=-allbins\n\
 cargo:rustc-link-arg-bin=foo=-Tlink.x\n\
 cargo:rustc-link-arg-bin=foo=-Map=foo.map\n\
 cargo::rustc-link-arg-bin=bar=-barflag\n\
-cargo:rustc-link-arg-tests=-testflag\n";
+cargo:rustc-link-arg-tests=-testflag\n\
+cargo:rustc-link-arg-examples=-exampleflag\n";
         let bso = parse_build_script_output(stdout, "/out");
         assert_eq!(bso.link_args, vec!["-C", "link-arg=-all"]);
         assert_eq!(bso.link_args_lib, vec!["-C", "link-arg=-libonly"]);
@@ -1109,6 +1132,7 @@ cargo:rustc-link-arg-tests=-testflag\n";
             &vec!["-C".to_string(), "link-arg=-barflag".into()]
         );
         assert_eq!(bso.link_args_tests, vec!["-C", "link-arg=-testflag"]);
+        assert_eq!(bso.link_args_examples, vec!["-C", "link-arg=-exampleflag"]);
     }
 
     #[test]
@@ -1127,7 +1151,6 @@ cargo:rustc-link-arg-tests=-testflag\n";
     fn build_script_output_noop_directives_are_ignored() {
         // None of these may leak into rustc_flags or link fields.
         let stdout = "\
-cargo:rustc-link-arg-examples=-ex\n\
 cargo::rustc-link-arg-benches=-bn\n\
 cargo:rerun-if-changed=build.rs\n\
 cargo::rerun-if-env-changed=CC\n\
