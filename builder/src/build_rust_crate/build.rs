@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::config::{BuildConfig, CrateMetadata, TerminalArtifacts};
+use super::config::{BuildConfig, CrateExample, CrateMetadata, TerminalArtifacts};
 use super::configure::{BuildScriptOutputs, build_env, detect_cargo_toml_info};
 use super::rustc::RustcFlags;
 use super::util::{echo_colored, remove_object_files, run_cmd, set_var};
@@ -77,11 +77,21 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Vec::new()
     };
+    let examples = if config.build_examples {
+        resolve_examples(config)?
+    } else {
+        Vec::new()
+    };
+    let example_tests = if config.build_tests {
+        test_examples(config).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let compiles_root_lib = compiles_root_lib(
         config.compile_root_lib,
         config.build_tests,
         config.terminal_artifacts,
-        !bins.is_empty() || !tests.is_empty(),
+        !bins.is_empty() || !tests.is_empty() || !examples.is_empty() || !example_tests.is_empty(),
     );
 
     // A terminal verifier consumes the normal library's reusable output.
@@ -213,22 +223,28 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         bb.build(name, path, BinKind::Bin)?;
     }
 
-    if config.build_examples {
-        for (name, path) in resolve_examples(config)? {
-            bb.build(&name, &path, BinKind::Example)?;
-        }
+    for (name, path) in &examples {
+        bb.build(name, path, BinKind::Example)?;
     }
 
     if config.build_tests {
         // Also build each bin as a --test harness (under $out/tests/) so
         // #[test] fns in src/main.rs / src/bin/ run; cargo tests [[bin]]
         // targets by default. Real bins stay under $out/bin/.
-        // TODO: skip bins with [[bin]] test=false once resolve_bins carries it.
-        for (name, path) in &bins {
+        for (name, path) in bins.iter().filter(|(name, _)| bin_has_test(config, name)) {
             bb.build(name, path, BinKind::Test { harness: true })?;
         }
         for (name, path, harness) in &tests {
             bb.build(name, path, BinKind::Test { harness: *harness })?;
+        }
+        for example in example_tests {
+            bb.build(
+                &example.name,
+                &example.path,
+                BinKind::ExampleTest {
+                    harness: !example.no_harness,
+                },
+            )?;
         }
     }
 
@@ -238,18 +254,18 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Whether a build without a reusable root library compiles the normal
 /// library. An installed test build keeps only executables, and only its bins
-/// and integration tests link the normal library; the `--test` library
+/// integration tests, and examples link the normal library; the `--test` library
 /// compiles from source either way.
 fn compiles_root_lib(
     compile_root_lib: bool,
     build_tests: bool,
     terminal_artifacts: TerminalArtifacts,
-    has_bins_or_tests: bool,
+    has_library_consumers: bool,
 ) -> bool {
     compile_root_lib
         || !build_tests
         || terminal_artifacts != TerminalArtifacts::Install
-        || has_bins_or_tests
+        || has_library_consumers
 }
 
 fn root_is_rust_linkable(root: &CrateMetadata) -> bool {
@@ -344,6 +360,7 @@ enum BinKind {
     Bin,
     Example,
     Test { harness: bool },
+    ExampleTest { harness: bool },
 }
 
 struct BinBuilder<'a> {
@@ -360,7 +377,7 @@ impl BinBuilder<'_> {
         path: &str,
         kind: BinKind,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let test = matches!(kind, BinKind::Test { .. });
+        let test = matches!(kind, BinKind::Test { .. } | BinKind::ExampleTest { .. });
         let example = matches!(kind, BinKind::Example);
         echo_colored(&format!(
             "Building {}{name}",
@@ -372,7 +389,9 @@ impl BinBuilder<'_> {
                 ""
             }
         ));
-        let out_dir = if test {
+        let out_dir = if matches!(kind, BinKind::ExampleTest { .. }) {
+            "target/test-examples"
+        } else if test {
             "target/tests"
         } else if example {
             "target/examples"
@@ -392,11 +411,14 @@ impl BinBuilder<'_> {
                 v
             }
             BinKind::Test { .. } => self.flags.bso_tests.clone(),
-            BinKind::Example => self.flags.bso_examples.clone(),
+            BinKind::Example | BinKind::ExampleTest { .. } => self.flags.bso_examples.clone(),
         };
         extra.extend_from_slice(self.lib_extern);
         let crate_name_ = name.replace('-', "_");
-        let harness = !matches!(kind, BinKind::Test { harness: false });
+        let harness = !matches!(
+            kind,
+            BinKind::Test { harness: false } | BinKind::ExampleTest { harness: false }
+        );
         let mut cmd = self.flags.cmd(
             &crate_name_,
             path,
@@ -479,6 +501,23 @@ pub(super) fn resolve_bins(config: &BuildConfig) -> Vec<(String, String)> {
         bins.extend(super::configure::inferred_bins(&config.crate_name));
     }
     bins
+}
+
+pub(super) fn bin_has_test(config: &BuildConfig, name: &str) -> bool {
+    !config
+        .crate_bin
+        .iter()
+        .any(|bin| bin.no_test && bin.name.as_deref().unwrap_or(&config.crate_name) == name)
+}
+
+pub(super) fn test_examples(config: &BuildConfig) -> impl Iterator<Item = &CrateExample> {
+    config.crate_example.iter().filter(|example| {
+        example.test
+            && example
+                .required_features
+                .iter()
+                .all(|feature| config.crate_features_raw.contains(feature))
+    })
 }
 
 pub(super) fn resolve_examples(

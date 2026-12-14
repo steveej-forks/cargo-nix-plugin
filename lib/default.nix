@@ -405,6 +405,7 @@ let
               inherit (target) name;
               path = lib.removePrefix "${manifestDir}/" target.src_path;
               requiredFeatures = target."required-features" or [ ];
+              inherit (target) test;
             }) (builtins.filter (target: builtins.elem "example" target.kind) package.targets);
       in
       lib.mapAttrs' (
@@ -849,6 +850,7 @@ in
       testsDrv = build.override {
         buildTests = true;
         compileRootLib = false;
+        crateExample = lib.filter (example: example.test or false) (crateInfo.crateExample or [ ]);
       };
       mkExecutableTarget =
         kind: target:
@@ -902,10 +904,8 @@ in
       # Compile and link every production target, but retain only a small
       # success verdict and direct dependency references.
       verify = build.override terminalOverride;
-      # Compile tests with dev-dependencies wired in: `.build.override
-      # { buildTests = true; }`, compiling the normal library only when a bin
-      # or integration test links it. buildRustCrate folds devDependencies into
-      # the --extern set only when buildTests is set.
+      # Compile test targets with dev-dependencies. The normal library is
+      # compiled when an executable target needs to link it.
       buildTests = testsDrv;
       # Compile and link every test target with effective dev-dependencies,
       # but do not retain the terminal executables.
@@ -932,7 +932,7 @@ in
           export CARGO_TARGET_TMPDIR="$(mktemp -d)"
           export RUST_BACKTRACE=''${RUST_BACKTRACE-1}
           shopt -s nullglob
-          for t in ${testsDrv}/tests/*; do
+          for t in ${testsDrv}/tests/* ${testsDrv}/test-examples/*; do
             echo "── running $(basename "$t")"
             "$t"
           done
@@ -963,7 +963,7 @@ in
       # externs / features / edition / build-script cfgs that compiled the
       # crate. The build fails iff a doctest fails. A member with no lib target
       # is a no-op, matching `cargo test --doc`.
-      doctest = (build.override { buildTests = true; }).overrideAttrs (old: {
+      doctest = (testsDrv.override { compileRootLib = true; }).overrideAttrs (old: {
         name = "${name}-doctest";
         postBuild = (old.postBuild or "") + ''
           build-rust-crate doctest

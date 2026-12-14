@@ -57,7 +57,7 @@ lib.makeOverridable
       terminalArtifacts ? "install",
       reusableRootLib ? null,
       # false lets an installed test build skip the normal library when none
-      # of its bins or integration tests link it.
+      # of its executable targets link it.
       compileRootLib ? true,
       preUnpack,
       postUnpack,

@@ -914,6 +914,7 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
                     name,
                     path,
                     required_features,
+                    no_test: bin.get("test").and_then(|v| v.as_bool()) == Some(false),
                 });
             }
         }
@@ -929,12 +930,30 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
                         name: Some(name),
                         path: Some(path),
                         required_features: Vec::new(),
+                        no_test: false,
                     });
                 }
             }
         }
         if !config.crate_bin.is_empty() {
             config.has_crate_bin = true;
+        }
+    }
+
+    for example in doc
+        .get("example")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+    {
+        if example.get("harness").and_then(|v| v.as_bool()) == Some(false)
+            && let Some(name) = example.get("name").and_then(|v| v.as_str())
+            && let Some(target) = config
+                .crate_example
+                .iter_mut()
+                .find(|target| target.name == name)
+        {
+            target.no_harness = true;
         }
     }
 

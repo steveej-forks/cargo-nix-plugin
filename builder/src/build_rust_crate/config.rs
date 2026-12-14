@@ -59,7 +59,7 @@ pub struct BuildConfig {
     #[serde(default)]
     pub reusable_root_lib: String,
     /// False lets an installed test build skip the normal library when none
-    /// of its bins or integration tests link it.
+    /// of its executable targets link it.
     #[serde(default = "default_true")]
     pub compile_root_lib: bool,
     #[serde(default = "default_codegen_units")]
@@ -159,6 +159,8 @@ pub struct CrateBin {
     pub path: Option<String>,
     #[serde(default)]
     pub required_features: Vec<String>,
+    #[serde(default)]
+    pub no_test: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,6 +170,10 @@ pub struct CrateExample {
     pub path: String,
     #[serde(default)]
     pub required_features: Vec<String>,
+    #[serde(default)]
+    pub test: bool,
+    #[serde(skip)]
+    pub no_harness: bool,
 }
 
 /// `[[test]]` target from Cargo.toml. Unlike CrateBin this is never supplied
