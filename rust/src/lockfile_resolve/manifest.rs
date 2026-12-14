@@ -533,6 +533,7 @@ fn discover_example_targets(
                 name,
                 path,
                 required_features: Vec::new(),
+                test: false,
             })
         {
             by_name.insert(target.name.clone(), target);
@@ -561,6 +562,7 @@ fn discover_example_targets(
                 name: name.to_string(),
                 path,
                 required_features: toml_str_array(item.get("required-features")),
+                test: item.get("test").and_then(|v| v.as_bool()).unwrap_or(false),
             },
         );
     }
@@ -1132,6 +1134,7 @@ mod tests {
             name = "renamed-demo"
             path = "examples/demo.rs"
             required-features = ["demo-feature"]
+            test = true
             "#,
         )
         .unwrap();
@@ -1164,11 +1167,13 @@ mod tests {
                     name: "example-dir".into(),
                     path: "examples/example-dir/main.rs".into(),
                     required_features: Vec::new(),
+                    test: false,
                 },
                 ExampleTarget {
                     name: "renamed-demo".into(),
                     path: "examples/demo.rs".into(),
                     required_features: vec!["demo-feature".into()],
+                    test: true,
                 },
             ]
         );

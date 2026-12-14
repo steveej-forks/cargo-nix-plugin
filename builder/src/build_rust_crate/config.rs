@@ -159,6 +159,8 @@ pub struct CrateBin {
     pub path: Option<String>,
     #[serde(default)]
     pub required_features: Vec<String>,
+    #[serde(default)]
+    pub no_test: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -168,6 +170,10 @@ pub struct CrateExample {
     pub path: String,
     #[serde(default)]
     pub required_features: Vec<String>,
+    #[serde(default)]
+    pub test: bool,
+    #[serde(skip)]
+    pub no_harness: bool,
 }
 
 /// `[[test]]` target from Cargo.toml. Unlike CrateBin this is never supplied
