@@ -77,11 +77,21 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Vec::new()
     };
+    let examples = if config.build_examples {
+        resolve_examples(config)?
+    } else {
+        Vec::new()
+    };
+    let example_tests = if config.build_tests {
+        test_examples(config).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let compiles_root_lib = compiles_root_lib(
         config.compile_root_lib,
         config.build_tests,
         config.terminal_artifacts,
-        !bins.is_empty() || !tests.is_empty(),
+        !bins.is_empty() || !tests.is_empty() || !examples.is_empty() || !example_tests.is_empty(),
     );
 
     // A terminal verifier consumes the normal library's reusable output.
@@ -213,10 +223,8 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         bb.build(name, path, BinKind::Bin)?;
     }
 
-    if config.build_examples {
-        for (name, path) in resolve_examples(config)? {
-            bb.build(&name, &path, BinKind::Example)?;
-        }
+    for (name, path) in &examples {
+        bb.build(name, path, BinKind::Example)?;
     }
 
     if config.build_tests {
@@ -229,7 +237,7 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         for (name, path, harness) in &tests {
             bb.build(name, path, BinKind::Test { harness: *harness })?;
         }
-        for example in test_examples(config) {
+        for example in example_tests {
             bb.build(
                 &example.name,
                 &example.path,
@@ -246,18 +254,18 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Whether a build without a reusable root library compiles the normal
 /// library. An installed test build keeps only executables, and only its bins
-/// and integration tests link the normal library; the `--test` library
+/// integration tests, and examples link the normal library; the `--test` library
 /// compiles from source either way.
 fn compiles_root_lib(
     compile_root_lib: bool,
     build_tests: bool,
     terminal_artifacts: TerminalArtifacts,
-    has_bins_or_tests: bool,
+    has_library_consumers: bool,
 ) -> bool {
     compile_root_lib
         || !build_tests
         || terminal_artifacts != TerminalArtifacts::Install
-        || has_bins_or_tests
+        || has_library_consumers
 }
 
 fn root_is_rust_linkable(root: &CrateMetadata) -> bool {

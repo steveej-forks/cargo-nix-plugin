@@ -904,10 +904,8 @@ in
       # Compile and link every production target, but retain only a small
       # success verdict and direct dependency references.
       verify = build.override terminalOverride;
-      # Compile tests with dev-dependencies wired in: `.build.override
-      # { buildTests = true; }`, compiling the normal library only when a bin
-      # or integration test links it. buildRustCrate folds devDependencies into
-      # the --extern set only when buildTests is set.
+      # Compile test targets with dev-dependencies. The normal library is
+      # compiled when an executable target needs to link it.
       buildTests = testsDrv;
       # Compile and link every test target with effective dev-dependencies,
       # but do not retain the terminal executables.
@@ -965,7 +963,7 @@ in
       # externs / features / edition / build-script cfgs that compiled the
       # crate. The build fails iff a doctest fails. A member with no lib target
       # is a no-op, matching `cargo test --doc`.
-      doctest = (build.override { buildTests = true; }).overrideAttrs (old: {
+      doctest = (testsDrv.override { compileRootLib = true; }).overrideAttrs (old: {
         name = "${name}-doctest";
         postBuild = (old.postBuild or "") + ''
           build-rust-crate doctest

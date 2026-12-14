@@ -37,6 +37,13 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
     for id in "tests::unit" "nodeps-lib::integration" "nodeps-lib::multi" "nodeps-lib::example/explicit-test" "explicit_example_test"; do
       grep -q "$id" "$report" || { echo "FAIL: $id not in report"; exit 1; }
     done
+
+    # An example can be the only executable that needs the normal library.
+    exampleDrv=$(nix-instantiate \
+      --option plugin-files "${plugin}/lib/nix/plugins" \
+      --expr '(import ${pluginSrc}/lib { pkgs = import ${pkgs.path} { system = "${pkgs.stdenv.hostPlatform.system}"; }; src = ${./example-only-project}; }).workspaceMembers.nodeps-example-only.nextestRun')
+    grep -E 'PASS .*nodeps-example-only::example/links-root example_links_its_root_library' "$(nix-store --realize "$exampleDrv")"
+
     if grep -q 'nodeps-lib::example/build-only' "$report"; then
       echo 'FAIL: an example without test = true is present in the report'
       exit 1
