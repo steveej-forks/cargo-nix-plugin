@@ -362,7 +362,13 @@ These are build candidates, not a list of runnable tests: the builder checks eli
 Case filters do not change the build graph.
 
 By default each harness gets the member's full source.
-To isolate edits, `localSrc` can return `{ src, workspace_member, testSources }`, where `src` contains production inputs and `testSources.suite` contains the complete test source, including runtime fixtures.
+For conventional Cargo layouts `localSrc` can return `{ src, workspace_member, testFiles }`.
+Keep `src` complete for suite discovery. Set `testFiles.root` to the workspace path and `production` to the fileset needed by normal builds, including manifests and build-script inputs.
+The optional `shared` fileset adds common test inputs. `library` and `bin` add inputs for the corresponding harnesses; omitting either gives those harnesses the full source.
+Use this option only when integration tests need no additional inputs beyond those common files, `tests/<name>.rs` and `tests/<name>/`.
+Cargo-Nix selects these from resolved targets, including `tests/<name>/main.rs`. Other integration layouts and examples use the full source.
+
+For custom layouts, return `{ src, workspace_member, testSources }` instead, where `src` contains production inputs and `testSources.suite` contains the complete test source, including runtime fixtures.
 Override individual harness inputs with `testSources.library`, `testSources.bin.<name>`, `testSources.integration.<name>` or `testSources.example.<name>`.
 Each defaults to `suite`, which defaults to `src`.
 Keep the same workspace layout, manifests, target discovery and feature settings across these source trees.

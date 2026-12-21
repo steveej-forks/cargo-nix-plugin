@@ -114,7 +114,26 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
         changed = (project ${changedBuild} {} []).nodeps-lib;
         mixed = good.nodeps-mixed;
         enabled = (project src {} [ "nodeps-mixed/custom" ]).nodeps-mixed;
+        split = (import ${pluginSrc}/lib {
+          inherit pkgs src;
+          localSrc = workspace_member: {
+            inherit src workspace_member;
+            testFiles = {
+              root = src;
+              production = pkgs.lib.fileset.difference src (src + "/lib/tests");
+              library = src + "/lib/src";
+              bin = src + "/lib/src";
+            };
+          };
+        }).workspaceMembers.nodeps-lib;
+        singleSrc = split.testTargets.integration.integration.src;
+        multiSrc = split.testTargets.integration.multi.src;
       in
+      assert builtins.pathExists (singleSrc + "/lib/tests/integration.rs");
+      assert !(builtins.pathExists (singleSrc + "/lib/tests/multi/helper.rs"));
+      assert builtins.pathExists (multiSrc + "/lib/tests/multi/helper.rs");
+      assert !(builtins.pathExists (multiSrc + "/lib/tests/integration.rs"));
+      assert !(builtins.pathExists (split.build.src + "/lib/tests"));
       assert original.build.drvPath == unit.build.drvPath;
       assert original.buildTests.drvPath != unit.buildTests.drvPath;
       assert original.testTargets.integration.multi.drvPath == unit.testTargets.integration.multi.drvPath;
@@ -125,6 +144,7 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
       assert original.testTargets.integration.integration.drvPath != changed.testTargets.integration.integration.drvPath;
       {
         unit = unit.buildTests;
+        split = split.buildTests;
         multi = multi.buildTests;
         changed = changed.buildTests;
         missing = (project src { integration.integration = ${missing}; } []).nodeps-lib.buildTests;
@@ -148,6 +168,9 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
     echo "PASS: private unit edit reached buildTests without invalidating the integration harness"
 
     good=$(realize buildTests)
+    split=$(realize split)
+    "$split/tests/multi"
+    "$split/tests/integration"
     multi=$(realize multi)
     changed=$(realize changed)
     test "$good/tests/multi" -ef "$edited/tests/multi"

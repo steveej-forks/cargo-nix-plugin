@@ -491,7 +491,14 @@ let
     if sourceType == "local" then
       # Accept legacy `localSrc` overrides that return a bare path/derivation.
       if lib.isAttrs ls && !lib.isDerivation ls && ls ? src then
-        ls
+        if ls ? testFiles then
+          assert lib.assertMsg (!(ls ? testSources)) "localSrc: choose testFiles or testSources";
+          import ./test-sources.nix {
+            inherit lib crateInfo;
+            local = ls;
+          }
+        else
+          ls
       else
         {
           src = ls;
