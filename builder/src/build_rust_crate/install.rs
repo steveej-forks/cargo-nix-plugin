@@ -208,6 +208,80 @@ fn install_executables(config: &BuildConfig) -> Result<(), Box<dyn std::error::E
     Ok(())
 }
 
+fn link_test_parts(
+    config: &BuildConfig,
+    parts: &[String],
+    tests_dst: &Path,
+    bin_dst: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use super::build::{
+        bin_has_test, resolve_bins, resolve_lib_path, resolve_tests, test_examples,
+    };
+    use std::collections::BTreeSet;
+
+    let mut expected = BTreeSet::new();
+    if resolve_lib_path(config).is_some() {
+        expected.insert(config.lib_test_filename());
+    }
+    for (name, _) in resolve_bins(config) {
+        let binaries = config
+            .test_binaries
+            .as_deref()
+            .ok_or("missing production binaries")?;
+        let source = Path::new(binaries).join("bin").join(&name);
+        if !source.is_file() || !is_executable(&source) {
+            return Err(format!("missing executable: {}", source.display()).into());
+        }
+        symlink(source, bin_dst.join(&name))?;
+        if bin_has_test(config, &name) && !expected.insert(name.clone()) {
+            return Err(format!("duplicate test artifact: {name}").into());
+        }
+    }
+    for (name, _, _) in resolve_tests(config) {
+        if !expected.insert(name.clone()) {
+            return Err(format!("duplicate test artifact: {name}").into());
+        }
+    }
+    link_harnesses(parts, tests_dst, expected)?;
+    let examples = test_examples(config)
+        .map(|example| example.name.clone())
+        .collect();
+    link_harnesses(
+        parts,
+        &Path::new(config.out_path()).join("test-examples"),
+        examples,
+    )
+}
+
+fn link_harnesses(
+    parts: &[String],
+    dst: &Path,
+    mut expected: std::collections::BTreeSet<String>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    for part in parts {
+        let dir = Path::new(part).join(dst.file_name().unwrap());
+        if !dir.try_exists()? {
+            continue;
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let file = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| "non-UTF-8 test filename")?;
+            if !expected.remove(&file) || !entry.path().is_file() || !is_executable(&entry.path()) {
+                return Err(format!("unexpected or invalid test artifact: {file}").into());
+            }
+            fs::create_dir_all(dst)?;
+            symlink(entry.path(), dst.join(file))?;
+        }
+    }
+    if !expected.is_empty() {
+        return Err(format!("missing test artifacts: {expected:?}").into());
+    }
+    Ok(())
+}
+
 fn install_tests(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     let out = config.out_path();
     let tests_dst = format!("{out}/tests");
@@ -215,6 +289,10 @@ fn install_tests(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>>
     let examples_dst = format!("{out}/test-examples");
     fs::create_dir_all(&tests_dst)?;
     fs::create_dir_all(&bin_dst)?;
+    if let Some(super::config::TestTarget::Suite { parts }) = &config.test_target {
+        link_test_parts(config, parts, Path::new(&tests_dst), Path::new(&bin_dst))?;
+        return super::nextest::write_binaries_metadata(config, &tests_dst, &examples_dst);
+    }
 
     // Tests → $out/tests; real bins → $out/bin (so CARGO_BIN_EXE_* resolves
     // and runTests doesn't execute them).
@@ -242,7 +320,9 @@ fn install_tests(config: &BuildConfig) -> Result<(), Box<dyn std::error::Error>>
         }
     }
 
-    super::nextest::write_binaries_metadata(config, &tests_dst, &examples_dst)?;
+    if config.test_target.is_none() {
+        super::nextest::write_binaries_metadata(config, &tests_dst, &examples_dst)?;
+    }
     Ok(())
 }
 

@@ -111,7 +111,7 @@ pub fn write_binaries_metadata(
 
     // (binary-id, target name, filename, kind)
     let mut targets: Vec<(String, String, String, &'static str)> = Vec::new();
-    let lib_test = format!("{}-{}", config.lib_name_normalized(), config.metadata);
+    let lib_test = config.lib_test_filename();
     let lib_kind = if config.crate_type.iter().any(|ty| ty == "proc-macro") {
         "proc-macro"
     } else {

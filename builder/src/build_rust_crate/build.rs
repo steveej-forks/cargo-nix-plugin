@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use super::config::{BuildConfig, CrateExample, CrateMetadata, TerminalArtifacts};
+use super::config::{BuildConfig, CrateExample, CrateMetadata, TerminalArtifacts, TestTarget};
 use super::configure::{BuildScriptOutputs, build_env, detect_cargo_toml_info};
 use super::rustc::RustcFlags;
 use super::util::{echo_colored, remove_object_files, run_cmd, set_var};
@@ -87,15 +87,17 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Vec::new()
     };
-    let compiles_root_lib = compiles_root_lib(
-        config.compile_root_lib,
-        config.build_tests,
-        config.terminal_artifacts,
-        !bins.is_empty() || !tests.is_empty() || !examples.is_empty() || !example_tests.is_empty(),
-    );
+    let compiles_root_lib = !matches!(config.test_target, Some(TestTarget::Library))
+        && compiles_root_lib(
+            config.compile_root_lib,
+            config.build_tests,
+            config.terminal_artifacts,
+            !bins.is_empty()
+                || !tests.is_empty()
+                || !examples.is_empty()
+                || !example_tests.is_empty(),
+        );
 
-    // A terminal verifier consumes the normal library's reusable output.
-    // Install-mode builds and Clippy still compile the selected root library.
     if !config.reusable_root_lib.is_empty() {
         let root = CrateMetadata::load(&config.reusable_root_lib).ok_or_else(|| {
             format!(
@@ -166,6 +168,7 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if config.build_tests
+        && matches!(config.test_target, None | Some(TestTarget::Library))
         && let Some(lib_src) = &lib_src
     {
         echo_colored(&format!("Building test lib {}", config.lib_name));
@@ -193,6 +196,13 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         run_cmd(&mut cmd, config.verbose)?;
     }
 
+    if matches!(config.test_target, Some(TestTarget::Library)) {
+        if lib_src.is_none() {
+            return Err(format!("{} has no library test target", config.crate_name).into());
+        }
+        return remove_object_files("target");
+    }
+
     let mut test_env: Vec<(String, String)> = Vec::new();
     if config.build_tests {
         let tmp = fs::canonicalize({
@@ -204,7 +214,10 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         test_env.push(("CARGO_TARGET_TMPDIR".into(), tmp));
         // Point CARGO_BIN_EXE_* at the installed $out/bin (sandbox path is
         // gone by the time tests run).
-        let out = config.out_path();
+        let out = config
+            .test_binaries
+            .as_deref()
+            .unwrap_or_else(|| config.out_path());
         for (name, _) in &bins {
             test_env.push((format!("CARGO_BIN_EXE_{name}"), format!("{out}/bin/{name}")));
         }
@@ -217,10 +230,12 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         test_env: &test_env,
     };
 
-    // Metadata mode type-checks terminal targets without producing executables.
-    // Other modes build real binaries so CARGO_BIN_EXE_<name> resolves.
-    for (name, path) in &bins {
-        bb.build(name, path, BinKind::Bin)?;
+    if config.test_target.is_none() {
+        for (name, path) in &bins {
+            bb.build(name, path, BinKind::Bin)?;
+        }
+    } else if !bins.is_empty() && config.test_binaries.is_none() {
+        return Err("missing production binaries for test target".into());
     }
 
     for (name, path) in &examples {
@@ -232,12 +247,23 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
         // #[test] fns in src/main.rs / src/bin/ run; cargo tests [[bin]]
         // targets by default. Real bins stay under $out/bin/.
         for (name, path) in bins.iter().filter(|(name, _)| bin_has_test(config, name)) {
-            bb.build(name, path, BinKind::Test { harness: true })?;
+            if config.test_target.as_ref().is_none_or(
+                |target| matches!(target, TestTarget::Bin { name: selected } if selected == name),
+            ) {
+                bb.build(name, path, BinKind::Test { harness: true })?;
+            }
         }
         for (name, path, harness) in &tests {
-            bb.build(name, path, BinKind::Test { harness: *harness })?;
+            if config.test_target.as_ref().is_none_or(|target| matches!(target, TestTarget::Integration { name: selected } if selected == name)) {
+                bb.build(name, path, BinKind::Test { harness: *harness })?;
+            }
         }
         for example in example_tests {
+            if config.test_target.as_ref().is_some_and(
+                |target| !matches!(target, TestTarget::Example { name } if name == &example.name),
+            ) {
+                continue;
+            }
             bb.build(
                 &example.name,
                 &example.path,

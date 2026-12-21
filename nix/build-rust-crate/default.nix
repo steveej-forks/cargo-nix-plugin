@@ -169,13 +169,14 @@ lib.makeOverridable
     assert lib.assertMsg
       (
         reusableRootLib == null
+        || buildTests
         || terminalArtifacts != "install"
         ||
           builtins.length (
             (if crateBin == null then [ ] else crateBin) ++ (if crateExample == null then [ ] else crateExample)
           ) == 1
       )
-      "buildRustCrate: install mode with reusableRootLib requires exactly one explicit executable target";
+      "buildRustCrate: install mode with reusableRootLib requires tests or exactly one explicit executable target";
     stdenv.mkDerivation (
       rec {
         __structuredAttrs = true;

@@ -52,6 +52,10 @@ pub struct BuildConfig {
     pub build_tests: bool,
     #[serde(default)]
     pub build_examples: bool,
+    #[serde(default)]
+    pub test_target: Option<TestTarget>,
+    #[serde(default)]
+    pub test_binaries: Option<String>,
     pub debug_info: u8,
     #[serde(default)]
     pub cargo_profiles: Option<CargoProfiles>,
@@ -132,6 +136,16 @@ fn default_cap_lints() -> String {
 }
 fn default_colors() -> String {
     "always".into()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase", deny_unknown_fields)]
+pub enum TestTarget {
+    Library,
+    Bin { name: String },
+    Integration { name: String },
+    Example { name: String },
+    Suite { parts: Vec<String> },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -374,6 +388,10 @@ impl BuildConfig {
 
     pub fn lib_name_normalized(&self) -> String {
         self.lib_name.replace('-', "_")
+    }
+
+    pub(super) fn lib_test_filename(&self) -> String {
+        format!("{}-{}", self.lib_name_normalized(), self.metadata)
     }
 
     pub fn is_cross_compiling(&self) -> bool {

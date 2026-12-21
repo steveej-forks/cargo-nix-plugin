@@ -6,6 +6,8 @@ const _VER: &str = env!("CARGO_PKG_VERSION");
 const _MANIFEST_DIR: &str = env!("CARGO_MANIFEST_DIR");
 
 fn main() {
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+    std::fs::write(out.join("generated"), "built").unwrap();
     // Exercise the run-time env path too: a directive consumed by the lib
     // build, and a value derived from a CARGO_* var.
     println!("cargo:rustc-cfg=nodeps_build_ok");

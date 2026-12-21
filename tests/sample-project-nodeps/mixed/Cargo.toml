@@ -11,3 +11,12 @@ description.workspace = true
 [[bin]]
 name = "explicit"
 path = "src/bin/explicit.rs"
+
+[features]
+custom = []
+
+[[test]]
+name = "custom"
+path = "custom.rs"
+harness = false
+required-features = ["custom"]

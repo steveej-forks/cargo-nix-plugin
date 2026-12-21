@@ -332,10 +332,8 @@ checks.x86_64-linux.my-crate-verify-tests =
   cargoNix.workspaceMembers.my-crate.verifyTests;
 ```
 
-`runTests` compiles lib unit tests and integration tests under `tests/`
-(with `[dev-dependencies]` wired in) and runs them sequentially. The regular
-`.build` derivation is unchanged. Integration tests can spawn the crate's
-binaries via `env!("CARGO_BIN_EXE_<name>")` exactly as under `cargo test`.
+`runTests` runs library, binary and integration tests sequentially, with `[dev-dependencies]` available to the harnesses.
+Tests can spawn the crate's ordinary `.build` binaries via `env!("CARGO_BIN_EXE_<name>")`.
 
 Tests that shell out to external tools at runtime declare them via
 `nativeCheckInputs` in `crateOverrides`; `runTests` puts them on PATH:
@@ -355,6 +353,19 @@ fresh temp dir. If you need different behaviour (test filters, `--nocapture`,
 a custom harness), the compiled artefacts are at `.buildTests` —
 `$out/tests/*` are the test executables, `$out/bin/*` the real binaries —
 and `runTests.passthru.testsDrv` points there too.
+
+`buildTests` assembles independently cached derivations from `testTargets.library`, `testTargets.bin.<name>`, `testTargets.integration.<name>` and opt-in `testTargets.example.<name>`.
+These are build candidates, not a list of runnable tests: the builder checks eligibility against the member manifest and features before publishing the suite.
+`nextestRun` uses that same suite and skips custom harnesses (`harness = false`), which `runTests` executes.
+Case filters do not change the build graph.
+
+By default each harness gets the member's full source.
+To isolate edits, `localSrc` can return `{ src, workspace_member, testSources }`, where `src` contains production inputs and `testSources.suite` contains the complete test source, including runtime fixtures.
+Override individual harness inputs with `testSources.library`, `testSources.bin.<name>`, `testSources.integration.<name>` or `testSources.example.<name>`.
+Each defaults to `suite`, which defaults to `src`.
+Keep the same workspace layout, manifests, target discovery and feature settings across these source trees.
+Include every file each build reads, including shared modules, build-script inputs and embedded assets; Cargo-Nix does not infer these from directory names.
+`nextestRun` remaps to the workspace `src` supplied to the plugin, so keep runtime data there too.
 
 Each member keeps the existing `.build`, `.buildTests`, and `.runTests`
 interfaces. `.verify` and `.verifyTests` perform the same full compilation and
@@ -383,8 +394,7 @@ doctest can't pass vacuously against a divergent dependency set. The
 derivation fails iff a doctest fails. A member with no lib target is a
 no-op, matching `cargo test --doc`.
 
-Known limitations: per-`[[bin]]` unit tests are not compiled, and tests
-under `examples/` / `benches/` are not discovered.
+Examples opt into testing with `test = true`. Benchmarks are not discovered.
 
 ## How It Works
 

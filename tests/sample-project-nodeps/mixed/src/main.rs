@@ -8,3 +8,8 @@ async fn _edition_probe() {}
 fn main() {
     println!("mixed-main ok");
 }
+
+#[test]
+fn main_harness() {
+    assert_eq!(env!("CARGO_BIN_NAME"), "nodeps-mixed");
+}

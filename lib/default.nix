@@ -875,7 +875,7 @@ in
       // lib.optionalAttrs hasLibrary {
         inherit reusableRootLib;
       };
-      testsDrv = build.override {
+      allTests = build.override {
         buildTests = true;
         compileRootLib = false;
         crateExample = lib.filter (example: example.test or false) (crateInfo.crateExample or [ ]);
@@ -909,6 +909,62 @@ in
             mainProgram = target.name;
           };
         });
+      sources = (resolveSrc crateInfo).testSources or { };
+      suiteSrc = sources.suite or allTests.src;
+      binCandidates = if build.hasCrateBin then build.crateBin else crateInfo.crateBin;
+      binaries = if binCandidates == [ ] then null else toString build;
+      linkedTests = allTests.override (
+        lib.optionalAttrs hasLibrary {
+          reusableRootLib = if binaries == null then reusableRootLib else build;
+        }
+      );
+      mkHarness =
+        base: testTarget: targetSrc:
+        base.overrideAttrs (old: {
+          testBinaries = if testTarget ? name then binaries else null;
+          inherit testTarget;
+          src = targetSrc;
+          name =
+            "${old.name}-${testTarget.kind}" + lib.optionalString (testTarget ? name) "-${testTarget.name}";
+        });
+      harnesses =
+        kind: candidates:
+        lib.genAttrs (map (t: t.name or name) candidates) (
+          targetName:
+          mkHarness linkedTests {
+            inherit kind;
+            name = targetName;
+          } (sources.${kind}.${targetName} or suiteSrc)
+        );
+      testTargets = {
+        bin = harnesses "bin" binCandidates;
+        integration = harnesses "integration" crateInfo.testTargets;
+        example = harnesses "example" allTests.crateExample;
+      }
+      // lib.optionalAttrs hasLibrary {
+        library = mkHarness allTests { kind = "library"; } (sources.library or suiteSrc);
+      };
+      testsDrv = allTests.overrideAttrs (_: {
+        src = suiteSrc;
+        testBinaries = binaries;
+        testTarget = {
+          kind = "suite";
+          parts = map toString (
+            lib.optional hasLibrary testTargets.library
+            ++ lib.attrValues testTargets.bin
+            ++ lib.attrValues testTargets.integration
+            ++ lib.attrValues testTargets.example
+          );
+        };
+        configurePhase = ''
+          member=$(build-rust-crate locate)
+          cd "$member"
+        '';
+        dontBuild = true;
+        installPhase = ''
+          build-rust-crate install
+        '';
+      });
     in
     {
       inherit packageId;
@@ -932,12 +988,13 @@ in
       # Compile and link every production target, but retain only a small
       # success verdict and direct dependency references.
       verify = build.override terminalOverride;
-      # Compile test targets with dev-dependencies. The normal library is
-      # compiled when an executable target needs to link it.
+      inherit testTargets;
       buildTests = testsDrv;
       # Compile and link every test target with effective dev-dependencies,
       # but do not retain the terminal executables.
-      verifyTests = testsDrv.override terminalOverride;
+      verifyTests = (allTests.override terminalOverride).overrideAttrs (_: {
+        src = suiteSrc;
+      });
       # Batteries-included runner: sequential across test binaries (matches
       # `cargo test`), libtest parallelism inside each. nativeCheckInputs
       # set via crateOverrides are forwarded so tests that shell out to
@@ -991,7 +1048,8 @@ in
       # externs / features / edition / build-script cfgs that compiled the
       # crate. The build fails iff a doctest fails. A member with no lib target
       # is a no-op, matching `cargo test --doc`.
-      doctest = (testsDrv.override { compileRootLib = true; }).overrideAttrs (old: {
+      doctest = (allTests.override { compileRootLib = true; }).overrideAttrs (old: {
+        src = suiteSrc;
         name = "${name}-doctest";
         postBuild = (old.postBuild or "") + ''
           build-rust-crate doctest
