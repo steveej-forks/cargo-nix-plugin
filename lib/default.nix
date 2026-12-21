@@ -880,13 +880,15 @@ in
         compileRootLib = false;
         crateExample = lib.filter (example: example.test or false) (crateInfo.crateExample or [ ]);
       };
+      inactiveFeatures =
+        target:
+        builtins.filter (feature: !(builtins.elem feature build.crateFeaturesRaw)) (
+          target.requiredFeatures or [ ]
+        );
       mkExecutableTarget =
         kind: target:
         let
-          requiredFeatures = target.requiredFeatures or [ ];
-          missingFeatures = builtins.filter (
-            feature: !(builtins.elem feature (crateInfo.resolvedDefaultFeatures or [ ]))
-          ) requiredFeatures;
+          missingFeatures = inactiveFeatures target;
           targetDrv = build.override {
             crateBin = if kind == "bin" then [ target ] else [ ];
             crateExample = if kind == "example" then [ target ] else [ ];
@@ -912,10 +914,24 @@ in
       sources = (resolveSrc crateInfo).testSources or { };
       suiteSrc = sources.suite or allTests.src;
       binCandidates = if build.hasCrateBin then build.crateBin else crateInfo.crateBin;
-      binaries = if binCandidates == [ ] then null else toString build;
+      splitBinaries = hasLibrary && !build.hasCrateBin;
+      binaries =
+        if binCandidates == [ ] then
+          null
+        else if !splitBinaries then
+          toString build
+        else
+          toString (
+            pkgs.linkFarm "${name}-test-binaries" (
+              map (target: {
+                name = "bin/${target.name}";
+                path = lib.getExe (mkExecutableTarget "bin" target);
+              }) (builtins.filter (target: inactiveFeatures target == [ ]) binCandidates)
+            )
+          );
       linkedTests = allTests.override (
         lib.optionalAttrs hasLibrary {
-          reusableRootLib = if binaries == null then reusableRootLib else build;
+          reusableRootLib = if build.hasCrateBin && binCandidates != [ ] then build else reusableRootLib;
         }
       );
       mkHarness =

@@ -85,7 +85,15 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
     testsDrv=$(nix-instantiate \
       --option plugin-files "${plugin}/lib/nix/plugins" \
       --expr "($cargoNixExpr).workspaceMembers.nodeps-lib.buildTests")
-    test -x "$(nix-store --realize "$testsDrv")/bin/helper"
+    helperDrv=$(nix-instantiate \
+      --option plugin-files "${plugin}/lib/nix/plugins" \
+      --expr "($cargoNixExpr).workspaceMembers.nodeps-lib.executableTargets.bins.helper")
+    helper="$(nix-store --realize "$testsDrv")/bin/helper"
+    test -x "$helper"
+    test "$helper" -ef "$(nix-store --realize "$helperDrv")/bin/helper" || {
+      echo 'FAIL: buildTests rebuilt the helper instead of reusing its executable target'
+      exit 1
+    }
     echo "PASS: nextestRun ran all test binaries"
 
     targets='

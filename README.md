@@ -332,8 +332,10 @@ checks.x86_64-linux.my-crate-verify-tests =
   cargoNix.workspaceMembers.my-crate.verifyTests;
 ```
 
-`runTests` runs library, binary and integration tests sequentially, with `[dev-dependencies]` available to the harnesses.
-Tests can spawn the crate's ordinary `.build` binaries via `env!("CARGO_BIN_EXE_<name>")`.
+`runTests` runs library, binary, integration and opt-in example tests sequentially, with `[dev-dependencies]` available to the harnesses.
+Tests can spawn production binaries via `env!("CARGO_BIN_EXE_<name>")`.
+Members with a library reuse its dependency build and the individual `executableTargets.bins` outputs.
+Binary-only members and explicit `crateBin` overrides use the ordinary `.build` binaries.
 
 Tests that shell out to external tools at runtime declare them via
 `nativeCheckInputs` in `crateOverrides`; `runTests` puts them on PATH:
