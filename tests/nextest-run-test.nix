@@ -56,6 +56,19 @@ let
     echo 'compile_error!("disabled integration compiled");' >> "$out/lib/tests/integration.rs"
     cp "$out/lib/tests/integration.rs" "$out/lib/tests/aliased.rs"
   '';
+  disabledAlias =
+    name: path:
+    edit name ''
+      cat >> "$out/lib/Cargo.toml" <<'EOF'
+
+      [[test]]
+      name = "renamed"
+      path = "${path}"
+      test = false
+      EOF
+    '';
+  directAlias = disabledAlias "direct-alias" "./tests/integration.rs";
+  parentAlias = disabledAlias "parent-alias" "tests/../tests/integration.rs";
   metadataFor =
     src:
     pkgs.runCommand "nodeps-metadata.json"
@@ -212,6 +225,10 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
         lockOff = run ${disabled} null false;
         metadataOn = run src (builtins.readFile ${metadataFor sampleProject}) true;
         metadataOff = run ${disabled} (builtins.readFile ${metadataFor disabled}) false;
+        lockDirectOff = run ${directAlias} null false;
+        metadataDirectOff = run ${directAlias} (builtins.readFile ${metadataFor directAlias}) false;
+        lockParent = run ${parentAlias} null true;
+        metadataParent = run ${parentAlias} (builtins.readFile ${metadataFor parentAlias}) true;
         multi = multi.buildTests;
         changed = changed.buildTests;
         missing = (project src { integration.integration = ${missing}; } []).nodeps-lib.buildTests;
@@ -235,14 +252,22 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
     done
     realize fullCheck
     realize splitCheck
-    for target in lockOn lockOff metadataOn metadataOff gated; do
+    for target in lockOn lockOff metadataOn metadataOff lockDirectOff metadataDirectOff metadataParent lockParent gated; do
+      echo "Checking $target"
       result=$(realize "$target")
       grep -E 'PASS .*tests::unit' "$result"
       grep -E 'PASS .*nodeps-lib::multi multi_file_test_uses_helper' "$result"
+      grep -E 'PASS .*nodeps-lib::example/explicit-test explicit_example_test' "$result"
+      if grep -F 'nodeps-lib::renamed ' "$result"; then exit 1; fi
       if [[ $target == *Off ]]; then
         if grep -F 'nodeps-lib::integration ' "$result"; then exit 1; fi
+        grep -F ' 3 tests run: 3 passed, 0 skipped' "$result"
       else
         grep -E 'PASS .*nodeps-lib::integration integration_links_against_lib' "$result"
+        grep -E 'PASS .*nodeps-lib::integration env_controlled_failure' "$result"
+        if [[ $target == *Parent ]]; then
+          grep -F ' 5 tests run: 5 passed, 0 skipped' "$result"
+        fi
       fi
       if [[ $target == gated ]]; then
         grep -E 'PASS .*nodeps-lib::feature-gated feature_gated_integration_test' "$result"

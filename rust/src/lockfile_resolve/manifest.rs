@@ -627,17 +627,18 @@ fn discover_test_targets(
         .into_iter()
         .flatten();
     if autotests {
+        // Cargo ignores `./` but keeps `..` when matching implicit test paths.
         let explicit_paths: HashSet<_> = declarations
             .clone()
             .filter_map(|item| item.get("path")?.as_str())
-            .map(|path| normalize_path(&manifest_dir.join(path)))
+            .map(|path| manifest_dir.join(path))
             .collect();
         for target in discover_directory_targets(manifest_dir, "tests", |name, path| TestTarget {
             name,
             path,
             harness: true,
         }) {
-            if !explicit_paths.contains(&normalize_path(&manifest_dir.join(&target.path))) {
+            if !explicit_paths.contains(&manifest_dir.join(&target.path)) {
                 by_name.insert(target.name.clone(), target);
             }
         }
