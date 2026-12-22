@@ -31,6 +31,43 @@ let
   missing = edit "missing" ''
     rm "$out/lib/tests/integration.rs"
   '';
+  compileError =
+    name: path:
+    edit "broken-${name}" ''
+      echo 'compile_error!("broken ${name} test");' >> "$out/lib/tests/${path}"
+    '';
+  changedGated = edit "changed-gated" ''
+    substituteInPlace "$out/lib/tests/feature-gated.rs" \
+      --replace-fail 'feature_gated_integration_test' 'edited_gated_integration_test'
+  '';
+  disabled = edit "disabled-integration" ''
+    cat >> "$out/lib/Cargo.toml" <<'EOF'
+
+    [[test]]
+    name = "integration"
+    path = "tests/integration.rs"
+    test = false
+
+    [[test]]
+    name = "renamed"
+    path = "./tests/aliased.rs"
+    test = false
+    EOF
+    echo 'compile_error!("disabled integration compiled");' >> "$out/lib/tests/integration.rs"
+    cp "$out/lib/tests/integration.rs" "$out/lib/tests/aliased.rs"
+  '';
+  metadataFor =
+    src:
+    pkgs.runCommand "nodeps-metadata.json"
+      {
+        nativeBuildInputs = [
+          pkgs.cargo
+          pkgs.rustc
+        ];
+      }
+      ''
+        cargo metadata --locked --format-version 1 --manifest-path ${src}/Cargo.toml > "$out"
+      '';
 in
 pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
   {
@@ -114,8 +151,9 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
         changed = (project ${changedBuild} {} []).nodeps-lib;
         mixed = good.nodeps-mixed;
         enabled = (project src {} [ "nodeps-mixed/custom" ]).nodeps-mixed;
-        split = (import ${pluginSrc}/lib {
-          inherit pkgs src;
+        splitProject = src: rootFeatures: metadata: import ${pluginSrc}/lib {
+          inherit pkgs src rootFeatures metadata;
+          cargoLock = builtins.readFile (src + "/Cargo.lock");
           localSrc = workspace_member: {
             inherit src workspace_member;
             testFiles = {
@@ -125,7 +163,21 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
               bin = src + "/lib/src";
             };
           };
-        }).workspaceMembers.nodeps-lib;
+        };
+        base = splitProject src [] null;
+        split = base.workspaceMembers.nodeps-lib;
+        gated = source: (splitProject source [ "nodeps-lib/gated-test" ] null).workspaceMembers.nodeps-lib;
+        before = (gated src).testTargets;
+        after = (gated ${changedGated}).testTargets;
+        checkEdited = source: let edited = splitProject source [] null; in
+          assert split.build.drvPath == edited.workspaceMembers.nodeps-lib.build.drvPath;
+          edited.clippy.workspaceMembers.nodeps-lib.checkTests;
+        run = source: metadata: expected:
+          let member = (splitProject source [] metadata).workspaceMembers.nodeps-lib; in
+          assert (member.testTargets.integration ? integration) == expected;
+          assert !(member.testTargets.integration ? renamed);
+          assert !(member.testTargets.integration ? aliased);
+          member.nextestRun;
         singleSrc = split.testTargets.integration.integration.src;
         multiSrc = split.testTargets.integration.multi.src;
       in
@@ -145,6 +197,21 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
       {
         unit = unit.buildTests;
         split = split.buildTests;
+        fullCheck = (import ${pluginSrc}/lib { inherit pkgs src; }).clippy.workspaceMembers.nodeps-lib.checkTests;
+        splitCheck = base.clippy.workspaceMembers.nodeps-lib.checkTests;
+        brokenSingle = checkEdited ${compileError "single" "integration.rs"};
+        brokenMulti = checkEdited ${compileError "multi" "multi/helper.rs"};
+        gated =
+          assert before.library.drvPath == after.library.drvPath;
+          assert before.integration.integration.drvPath == after.integration.integration.drvPath;
+          assert before.integration.multi.drvPath == after.integration.multi.drvPath;
+          assert before.integration.feature-gated.drvPath != after.integration.feature-gated.drvPath;
+          (gated src).nextestRun;
+        editedGated = (gated ${changedGated}).nextestRun;
+        lockOn = run src null true;
+        lockOff = run ${disabled} null false;
+        metadataOn = run src (builtins.readFile ${metadataFor sampleProject}) true;
+        metadataOff = run ${disabled} (builtins.readFile ${metadataFor disabled}) false;
         multi = multi.buildTests;
         changed = changed.buildTests;
         missing = (project src { integration.integration = ${missing}; } []).nodeps-lib.buildTests;
@@ -159,6 +226,32 @@ pkgs.runCommand "cargo-nix-plugin-nextest-run-test"
       drv=$(nix-instantiate --option plugin-files "${plugin}/lib/nix/plugins" --expr "$targets" -A "$1") || return
       nix-store --realize "$drv"
     }
+    for target in Single Multi; do
+      if realize "broken$target" > check.log 2>&1; then
+        echo "FAIL: split checkTests skipped $target"
+        exit 1
+      fi
+      grep -Fi "broken $target test" check.log || { cat check.log; exit 1; }
+    done
+    realize fullCheck
+    realize splitCheck
+    for target in lockOn lockOff metadataOn metadataOff gated; do
+      result=$(realize "$target")
+      grep -E 'PASS .*tests::unit' "$result"
+      grep -E 'PASS .*nodeps-lib::multi multi_file_test_uses_helper' "$result"
+      if [[ $target == *Off ]]; then
+        if grep -F 'nodeps-lib::integration ' "$result"; then exit 1; fi
+      else
+        grep -E 'PASS .*nodeps-lib::integration integration_links_against_lib' "$result"
+      fi
+      if [[ $target == gated ]]; then
+        grep -E 'PASS .*nodeps-lib::feature-gated feature_gated_integration_test' "$result"
+      elif grep -F 'nodeps-lib::feature-gated ' "$result"; then
+        exit 1
+      fi
+    done
+    edited_gated=$(realize editedGated)
+    grep -E 'PASS .*nodeps-lib::feature-gated edited_gated_integration_test' "$edited_gated"
     edited=$(realize unit)
     if "$edited"/tests/nodeps_lib-* --exact tests::unit > unit.log 2>&1; then
       echo "FAIL: private unit edit missed by buildTests"

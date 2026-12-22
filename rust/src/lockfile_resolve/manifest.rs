@@ -621,40 +621,28 @@ fn discover_test_targets(
         .get("autotests")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let entries = if autotests {
-        std::fs::read_dir(manifest_dir.join("tests")).ok()
-    } else {
-        None
-    };
-    for e in entries.into_iter().flatten().flatten() {
-        let path = e.path();
-        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let target = if fname.ends_with(".rs") && path.is_file() {
-            Some((fname.trim_end_matches(".rs"), format!("tests/{fname}")))
-        } else if path.join("main.rs").is_file() {
-            Some((fname, format!("tests/{fname}/main.rs")))
-        } else {
-            None
-        };
-        if let Some((name, path)) = target {
-            by_name.insert(
-                name.to_string(),
-                TestTarget {
-                    name: name.to_string(),
-                    path,
-                    harness: true,
-                },
-            );
-        }
-    }
-    for item in toml
+    let declarations = toml
         .get("test")
         .and_then(|v| v.as_array())
         .into_iter()
-        .flatten()
-    {
+        .flatten();
+    if autotests {
+        let explicit_paths: HashSet<_> = declarations
+            .clone()
+            .filter_map(|item| item.get("path")?.as_str())
+            .map(|path| normalize_path(&manifest_dir.join(path)))
+            .collect();
+        for target in discover_directory_targets(manifest_dir, "tests", |name, path| TestTarget {
+            name,
+            path,
+            harness: true,
+        }) {
+            if !explicit_paths.contains(&normalize_path(&manifest_dir.join(&target.path))) {
+                by_name.insert(target.name.clone(), target);
+            }
+        }
+    }
+    for item in declarations {
         let Some(name) = item.get("name").and_then(|v| v.as_str()) else {
             continue;
         };

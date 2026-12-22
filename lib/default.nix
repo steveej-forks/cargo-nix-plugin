@@ -1117,10 +1117,14 @@ in
         # Keep dependency rlibs and build scripts reusable while terminal
         # targets stop after metadata emission. JSON diagnostics remain in out.
         check = build.override { terminalArtifacts = "metadata"; };
-        checkTests = build.override {
-          buildTests = true;
-          terminalArtifacts = "metadata";
-        };
+        checkTests =
+          (build.override {
+            buildTests = true;
+            terminalArtifacts = "metadata";
+          }).overrideAttrs
+            (old: {
+              src = (resolveSrc clippyResolved.crates.${packageId}).testSources.suite or old.src;
+            });
         report = "${build}/share/cargo-nix/clippy-diagnostics.jsonl";
       }
     ) resolved.workspaceMembers;

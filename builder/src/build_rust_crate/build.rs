@@ -254,9 +254,7 @@ pub fn run(config: &mut BuildConfig) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         for (name, path, harness) in &tests {
-            if config.test_target.as_ref().is_none_or(|target| matches!(target, TestTarget::Integration { name: selected } if selected == name)) {
-                bb.build(name, path, BinKind::Test { harness: *harness })?;
-            }
+            bb.build(name, path, BinKind::Test { harness: *harness })?;
         }
         for example in example_tests {
             if config.test_target.as_ref().is_some_and(
@@ -580,8 +578,18 @@ pub(super) fn resolve_examples(
 /// Merge explicit `[[test]]` with autotests-inferred targets, dedupe by
 /// name/path, filter on required-features, carry `harness` through.
 pub(super) fn resolve_tests(config: &BuildConfig) -> Vec<(String, String, bool)> {
+    let selected = match &config.test_target {
+        None | Some(TestTarget::Suite { .. }) => None,
+        Some(TestTarget::Integration { name }) => Some(name),
+        Some(TestTarget::Library | TestTarget::Bin { .. } | TestTarget::Example { .. }) => {
+            return Vec::new();
+        }
+    };
     let mut tests: Vec<(String, String, bool)> = Vec::new();
     for t in &config.crate_tests {
+        if t.no_test || selected.is_some_and(|name| name != &t.name) {
+            continue;
+        }
         if !t.required_features.is_empty()
             && !t
                 .required_features
@@ -613,11 +621,14 @@ pub(super) fn resolve_tests(config: &BuildConfig) -> Vec<(String, String, bool)>
     }
     if config.autotests {
         for (name, path) in inferred_tests() {
-            let taken = config
-                .crate_tests
-                .iter()
-                .any(|t| t.name == name || t.path.as_deref() == Some(path.as_str()));
-            if !taken {
+            let taken = config.crate_tests.iter().any(|t| {
+                t.name == name
+                    || t.path.as_deref().is_some_and(|declared| {
+                        let declared = Path::new(declared);
+                        declared.strip_prefix(".").unwrap_or(declared) == Path::new(&path)
+                    })
+            });
+            if !taken && selected.is_none_or(|target| target == &name) {
                 tests.push((name, path, true));
             }
         }

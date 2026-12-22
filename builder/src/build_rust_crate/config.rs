@@ -198,6 +198,7 @@ pub struct CrateExample {
 #[derive(Debug)]
 pub struct CrateTest {
     pub name: String,
+    pub no_test: bool,
     pub path: Option<String>,
     pub required_features: Vec<String>,
     /// `harness = false` → `--cfg test` instead of `--test` (cargo build_base_args).

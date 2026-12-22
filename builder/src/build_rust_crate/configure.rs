@@ -978,6 +978,7 @@ pub fn detect_cargo_toml_info(config: &mut BuildConfig) {
             let harness = t.get("harness").and_then(|v| v.as_bool()).unwrap_or(true);
             config.crate_tests.push(super::config::CrateTest {
                 name,
+                no_test: t.get("test").and_then(|v| v.as_bool()) == Some(false),
                 path,
                 required_features,
                 harness,

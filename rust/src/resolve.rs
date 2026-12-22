@@ -439,7 +439,7 @@ pub fn resolve_workspace_with_roots(
         let test_targets: Vec<TestTarget> = if is_workspace_member {
             pkg.targets
                 .iter()
-                .filter(|t| t.kind.contains(&TargetKind::Test))
+                .filter(|t| t.test && t.kind.contains(&TargetKind::Test))
                 .map(|t| TestTarget {
                     name: t.name.clone(),
                     path: relative_src_path(&t.src_path, &pkg.manifest_path),
